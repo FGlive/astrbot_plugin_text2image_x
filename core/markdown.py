@@ -284,7 +284,6 @@ def _parse_line_with_emphasis_state(text: str,
     """按顺序解析文本并维护跨行强调状态。"""
     segments: list[TextSegment] = []
     buffer: list[str] = []
-    in_code = False
     i = 0
 
     def flush_buffer():
@@ -321,14 +320,18 @@ def _parse_line_with_emphasis_state(text: str,
 
     while i < len(text):
         if text[i] == '`':
-            in_code = not in_code
-            buffer.append(text[i])
-            i += 1
-            continue
-
-        if in_code:
-            buffer.append(text[i])
-            i += 1
+            close = text.find('`', i + 1)
+            if close == -1:
+                # 无闭合反引号：按字面量保留
+                buffer.append(text[i])
+                i += 1
+                continue
+            # 行内代码：整段原样取出，其中的 * / _ 不再当作强调标记
+            flush_buffer()
+            inner = text[i + 1:close]
+            if inner:
+                segments.append(TextSegment(text=inner, code=True))
+            i = close + 1
             continue
 
         if text.startswith("~~", i):

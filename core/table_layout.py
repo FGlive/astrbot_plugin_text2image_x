@@ -125,8 +125,8 @@ def calc_table_card_height(
 
         total_height += title_lines * table_line_height + field_lines * table_line_height + card_padding * 2
 
-    if len(data_rows) > 1:
-        total_height += card_margin * (len(data_rows) - 1)
+    # 与 draw_table_cards 保持一致：每张卡片（含最后一张）之后都留有 card_margin
+    total_height += card_margin * len(data_rows)
 
     return total_height
 

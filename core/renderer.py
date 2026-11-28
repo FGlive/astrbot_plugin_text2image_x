@@ -1,6 +1,7 @@
 """文本渲染器"""
 
 import tempfile
+import unicodedata
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -25,6 +26,28 @@ except Exception:  # 兼容独立测试/未安装 AstrBot 的环境
 
 # 不能出现在行首的标点符号（避头标点）
 NO_LINE_START = set('，。、；：？！）】》」』"\',.;:?!)>]}·…—～')
+
+
+# 表格内优先断行的字符（避免把标识符、URL 从中间劈开）
+_BREAK_AFTER = set(" \t-_/.,;:!?、，。；：！？·)|]}>")
+
+
+def _char_cells(ch: str) -> int:
+    """终端列宽：全角/宽字符占 2 列，其余占 1 列。"""
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _mk_item(segments, is_empty=False, is_table=False, is_hr=False, table_data=None):
+    """构造一个渲染行条目（行高与代码字号在布局阶段回填）。"""
+    return {
+        "segments": segments,
+        "is_empty": is_empty,
+        "is_table": is_table,
+        "is_hr": is_hr,
+        "table_data": table_data,
+        "code_size": 0,
+        "line_h": 0,
+    }
 
 
 class TextRenderer:
@@ -244,21 +267,21 @@ class TextRenderer:
         lines = text.split('\n')
         hide_first_col_label = bool(self._get_config("hide_table_first_column_label", False))
         ctx = LineContext(hide_table_first_column_label=hide_first_col_label)
-        render_items = []  # (segments, is_empty, is_table, is_hr, table_data)
+        render_items = []  # _mk_item 条目：segments/is_empty/is_table/is_hr/table_data/code_size/line_h
 
         for line in lines:
             md_segments = parse_markdown(line, ctx)
 
             # 检查是否是分割线
             if md_segments and md_segments[0].horizontal_rule:
-                render_items.append(([], False, False, True, None))
+                render_items.append(_mk_item([], is_hr=True))
                 continue
 
             # 检查是否是结构化表格标记
             if md_segments and md_segments[0].is_table:
                 table_data = md_segments[0].table_rows
                 if table_data:
-                    render_items.append(([], False, True, False, table_data))
+                    render_items.append(_mk_item([], is_table=True, table_data=table_data))
                 continue
 
             # 保留旧兼容分支：只接受「旧式整表文本」（带 | 或 │ 的 no_wrap 片段）。
@@ -273,14 +296,14 @@ class TextRenderer:
             ):
                 table_data = parse_table(md_segments[0].text)
                 if table_data:
-                    render_items.append(([], False, True, False, table_data))
+                    render_items.append(_mk_item([], is_table=True, table_data=table_data))
                     continue
 
             if not md_segments:
                 # 表格/代码块解析过程中的中间行不应生成空白占位
                 if ctx.in_table or ctx.in_code_block:
                     continue
-                render_items.append(([], True, False, False, None))
+                render_items.append(_mk_item([], is_empty=True))
                 continue
 
             # 处理每个片段
@@ -291,17 +314,18 @@ class TextRenderer:
                     continue
 
                 if seg.code_block:
-                    # 对代码块每行进行 emoji 分割（markdown.py 已按行拆分；这里只做 emoji 拆分，不再 split('\n')）
-                    emoji_subs = self.emoji_handler.split_text(seg.text)
-                    for es in emoji_subs:
-                        # 保留 code_block 属性
+                    # 代码块每行是一个原子布局单元：内部拆分（emoji 分段）不得改变换行行为，
+                    # 因此所有子片段都保留 code_block/no_wrap，并统一走等宽列布局。
+                    code_parts = []
+                    for es in self.emoji_handler.split_text(seg.text):
                         es.code_block = True
                         es.no_wrap = True
-                        # 如果是 emoji，不设置 code_block（避免等宽字体渲染问题）
-                        if es.is_emoji:
-                            es.code_block = False
-                            es.no_wrap = False
-                        segments.append(es)
+                        es.is_emoji = False
+                        code_parts.append(es)
+                    if not code_parts:
+                        # 空代码行仍占一行，保证代码块背景连续
+                        code_parts.append(TextSegment(text="", code_block=True, no_wrap=True))
+                    segments.extend(code_parts)
                     continue
 
                 if seg.text:
@@ -349,28 +373,16 @@ class TextRenderer:
                         if list_is_item and list_continuation_active:
                             for prev_seg, _ in line_segments:
                                 prev_seg.list_continuation = True
-                        render_items.append((line_segments, False, False, False, None))
+                        render_items.append(_mk_item(line_segments))
                         line_segments = []
                         current_x = 0
                     else:
-                        render_items.append(([], True, False, False, None))
+                        render_items.append(_mk_item([], is_empty=True))
                     continue
 
                 if seg.code_block:
-                    # 代码块使用等宽字体计算宽度，与绘制阶段保持一致
-                    code_calc_font = self._load_mono_font(real_font_size) or font
-                    text_width = sum(self._get_char_render_width(code_calc_font, c, seg.bold) for c in seg.text)
-                    if current_x + text_width > effective_width - 2 and current_x > 0:
-                        if list_is_item:
-                            if list_continuation_active:
-                                for prev_seg, _ in line_segments:
-                                    prev_seg.list_continuation = True
-                            list_continuation_active = True
-                        render_items.append((line_segments, False, False, False, None))
-                        line_segments = []
-                        current_x = 0
-                    line_segments.append((seg, text_width))
-                    current_x += text_width
+                    # 代码块行整体作为一个布局单元：宽度由块级等宽列布局决定，绝不在行内换行
+                    line_segments.append((seg, 0))
                     continue
 
                 # 标题片段进入字符级换行处理
@@ -382,7 +394,7 @@ class TextRenderer:
                                 for prev_seg, _ in line_segments:
                                     prev_seg.list_continuation = True
                             list_continuation_active = True
-                        render_items.append((line_segments, False, False, False, None))
+                        render_items.append(_mk_item(line_segments))
                         line_segments = []
                         current_x = 0
                     line_segments.append((seg, emoji_size))
@@ -395,7 +407,7 @@ class TextRenderer:
                                 for prev_seg, _ in line_segments:
                                     prev_seg.list_continuation = True
                             list_continuation_active = True
-                        render_items.append((line_segments, False, False, False, None))
+                        render_items.append(_mk_item(line_segments))
                         line_segments = []
                         current_x = 0
                     line_segments.append((seg, seg_width))
@@ -424,20 +436,39 @@ class TextRenderer:
                             next_char = chars[i + 1]
                             next_width = self._get_char_render_width(calc_font, next_char, seg.bold)
                             if current_x + char_width + next_width > effective_width - 2:
-                                render_items.append((line_segments, False, False, False, None))
+                                render_items.append(_mk_item(line_segments))
                                 line_segments = []
                                 current_x = 0
                                 need_wrap = False
 
                         if need_wrap:
-                            if list_is_item and list_continuation_active:
-                                for prev_seg, _ in line_segments:
-                                    prev_seg.list_continuation = True
-                            render_items.append((line_segments, False, False, False, None))
-                            line_segments = []
-                            current_x = 0
-                            if list_is_item:
-                                list_continuation_active = True
+                            # 优先在词边界断行，避免把标识符/URL/行内代码从中间劈开
+                            split_index, split_width = self._last_word_break(
+                                line_segments, effective_width * 0.4)
+                            if split_index:
+                                head = line_segments[:split_index]
+                                tail = line_segments[split_index:]
+                                while tail and tail[0][0].text == " ":
+                                    split_width += tail[0][1]
+                                    tail = tail[1:]
+                                if list_is_item and list_continuation_active:
+                                    for prev_seg, _ in head:
+                                        prev_seg.list_continuation = True
+                                render_items.append(_mk_item(head))
+                                line_segments = tail
+                                current_x -= split_width
+                                if list_is_item:
+                                    list_continuation_active = True
+                                need_wrap = False
+                            else:
+                                if list_is_item and list_continuation_active:
+                                    for prev_seg, _ in line_segments:
+                                        prev_seg.list_continuation = True
+                                render_items.append(_mk_item(line_segments))
+                                line_segments = []
+                                current_x = 0
+                                if list_is_item:
+                                    list_continuation_active = True
                         line_segments.append((TextSegment(text=char,
                                                            bold=seg.bold,
                                                            italic=seg.italic,
@@ -458,32 +489,35 @@ class TextRenderer:
                 if list_is_item and list_continuation_active:
                     for prev_seg, _ in line_segments:
                         prev_seg.list_continuation = True
-                render_items.append((line_segments, False, False, False, None))
+                render_items.append(_mk_item(line_segments))
 
         # 收尾：如果文本以表格结束，补结构化表格数据
         if ctx.in_table and ctx.table_rows:
             table_segments = _serialize_table(ctx)
             if table_segments and table_segments[0].table_rows:
-                render_items.append(([], False, True, False, table_segments[0].table_rows))
+                render_items.append(_mk_item([], is_table=True, table_data=table_segments[0].table_rows))
             ctx.in_table = False
             ctx.table_rows.clear()
             ctx.table_header_parsed = False
 
+        # 代码块整体自适应：按最宽行决定字号，保证 ASCII 图不被逐字折断
+        self._plan_code_blocks(render_items, text_area_width, real_font_size)
+
         # 计算画布高度
         total_height = 0
-        for segments, is_empty, is_table, is_hr, _ in render_items:
-            if is_hr:
-                total_height += int(line_pixel_height * 0.8)
-            elif is_table:
-                table_h = self._calc_table_height(_, table_line_height, font,
-                                                  text_area_width, scale)
-                total_height += table_h
-            elif is_empty:
-                total_height += int(line_pixel_height * 0.5)
+        for item in render_items:
+            segments = item["segments"]
+            if item["is_hr"]:
+                line_h = int(line_pixel_height * 0.8)
+            elif item["is_table"]:
+                line_h = self._calc_table_height(item["table_data"], table_line_height, font,
+                                                 text_area_width, scale)
+            elif item["is_empty"]:
+                line_h = int(line_pixel_height * 0.5)
+            elif item["code_size"]:
+                line_h = self._code_line_height(item["code_size"])
             else:
                 line_h = line_pixel_height
-                if any(seg.code_block for seg, _ in segments):
-                    line_h = int(line_pixel_height * 0.8)
 
                 # 计算该行中的最大字体高度（用于标题行自适应）
                 max_font_height = font_height
@@ -506,7 +540,8 @@ class TextRenderer:
                     # 确保至少不小于原行高
                     line_h = max(line_h, line_pixel_height)
 
-                total_height += line_h
+            item["line_h"] = line_h
+            total_height += line_h
 
         canvas_height = total_height + real_padding_y * 2
 
@@ -516,28 +551,51 @@ class TextRenderer:
         canvas = Image.new("RGBA", (real_width, canvas_height), (*bg_rgb, 255))
         draw = ImageDraw.Draw(canvas)
 
+        # 代码块背景：整块一次性绘制，避免逐行圆角矩形把代码切成多个盒子
+        run_top = None
+        cursor_y = real_padding_y
+        for item in render_items:
+            if item["code_size"]:
+                if run_top is None:
+                    run_top = cursor_y
+            elif run_top is not None:
+                self._draw_code_block_bg(draw, run_top, cursor_y, content_left, content_right, scale)
+                run_top = None
+            cursor_y += item["line_h"]
+        if run_top is not None:
+            self._draw_code_block_bg(draw, run_top, cursor_y, content_left, content_right, scale)
+
         # 绘制
         y = real_padding_y
-        for segments, is_empty, is_table, is_hr, table_data in render_items:
-            if is_hr:
+        for item in render_items:
+            segments = item["segments"]
+            current_line_height = item["line_h"]
+
+            if item["is_hr"]:
                 # 绘制分割线
-                hr_y = y + int(line_pixel_height * 0.4)
+                hr_y = y + int(current_line_height * 0.5)
                 draw.line([(content_left, hr_y), (content_right, hr_y)],
                          fill=(200, 200, 200), width=2)
-                y += int(line_pixel_height * 0.8)
+                y += current_line_height
                 continue
 
-            if is_table:
-                y = self._draw_table(draw, table_data, content_left, y, text_area_width,
+            if item["is_table"]:
+                y = self._draw_table(draw, item["table_data"], content_left, y, text_area_width,
                                     font, real_font_size, table_line_height,
                                     scale, text_rgb, bg_rgb)
                 continue
 
-            if is_empty:
-                y += int(line_pixel_height * 0.5)
+            if item["is_empty"]:
+                y += current_line_height
                 continue
 
-            is_code_line = any(seg.code_block for seg, _ in segments)
+            if item["code_size"]:
+                # 代码块：等宽列布局，禁止行内换行，缺字回退到中文字体
+                self._draw_code_line(draw, segments, content_left, y, item["code_size"],
+                                     current_line_height, text_rgb)
+                y += current_line_height
+                continue
+
             is_list_continuation = any(seg.list_continuation for seg, _ in segments)
 
             line_segments_only = [seg for seg, _ in segments]
@@ -550,38 +608,6 @@ class TextRenderer:
             )
             is_quote_line = line_layout["quote_offset"] > 0
             is_list_line = bool(line_layout["list_bullet_text"])
-
-            # 计算该行的实际行高和最大字体高度
-            current_line_height = line_pixel_height
-            max_font_height_in_line = font_height
-            has_emoji = any(seg.is_emoji for seg, _ in segments)
-
-            for seg, _ in segments:
-                if seg.heading:
-                    heading_size = int(real_font_size * (1.8 - seg.heading * 0.15))
-                    heading_font = self._load_font(heading_size)
-                    h_height = self._get_font_height(heading_font, heading_size)
-                    max_font_height_in_line = max(max_font_height_in_line, h_height)
-
-            # 如果行中包含 emoji，确保行高能容纳 emoji
-            if has_emoji:
-                max_font_height_in_line = max(max_font_height_in_line, emoji_size)
-
-            # 根据最大字体高度调整行高
-            if max_font_height_in_line > font_height:
-                current_line_height = int(max_font_height_in_line * line_height)
-                current_line_height = max(current_line_height, line_pixel_height)
-
-            if is_code_line:
-                current_line_height = int(line_pixel_height * 0.8)
-
-            # 代码块背景
-            if is_code_line:
-                bg_x = content_left
-                bg_y = y - 2 * scale
-                bg_h = current_line_height + 4 * scale
-                draw.rounded_rectangle([bg_x, bg_y, content_right, bg_y + bg_h],
-                                     radius=4 * scale, fill=(245, 245, 245))
 
             # 引用左边框
             quote_bar_width = line_layout["quote_bar_width"]
@@ -697,6 +723,142 @@ class TextRenderer:
             y += current_line_height
 
         return self._save_image(canvas, bg_rgb)
+
+    def _code_mono(self, size: int) -> Tuple[ImageFont.FreeTypeFont, int]:
+        """代码块等宽字体与单列宽度（像素）。"""
+        mono = self._load_mono_font(size)
+        if mono is None:
+            mono = self._load_font(size)
+        return mono, max(1, int(round(mono.getlength("M"))))
+
+    def _code_line_height(self, size: int) -> int:
+        """代码块行高：略大于字号，保持整块紧凑。"""
+        return max(1, int(size * 1.35))
+
+    def _is_code_item(self, item: Dict[str, Any]) -> bool:
+        segments = item.get("segments") or []
+        return bool(segments) and all(seg.code_block for seg, _ in segments)
+
+    def _code_cells(self, item: Dict[str, Any]) -> int:
+        return sum(_char_cells(ch) for seg, _ in item["segments"] for ch in seg.text)
+
+    def _split_code_items(self, block: List[Dict[str, Any]], fit_cells: int) -> List[Dict[str, Any]]:
+        """最小字号下仍超宽的代码行按列切分（保持等宽对齐，不做逐字断行）。"""
+        result: List[Dict[str, Any]] = []
+        for item in block:
+            text = "".join(seg.text for seg, _ in item["segments"])
+            if sum(_char_cells(ch) for ch in text) <= fit_cells:
+                result.append(item)
+                continue
+            chunk = ""
+            cells = 0
+            for ch in text:
+                width = _char_cells(ch)
+                if cells + width > fit_cells and chunk:
+                    result.append(_mk_item([(TextSegment(text=chunk, code_block=True, no_wrap=True), 0)]))
+                    chunk = ""
+                    cells = 0
+                chunk += ch
+                cells += width
+            if chunk:
+                result.append(_mk_item([(TextSegment(text=chunk, code_block=True, no_wrap=True), 0)]))
+        return result
+
+    def _plan_code_blocks(self, items: List[Dict[str, Any]], text_area_width: int,
+                          real_font_size: int) -> None:
+        """按最宽行给每个连续代码块选一个字号，必要时按列切分超宽行。
+
+        ASCII 图（表格线、箭头）靠列对齐才有意义，因此代码块不做逐字换行：
+        先整体缩放，缩放到底仍放不下才按列切分。
+        """
+        if not items:
+            return
+
+        min_size = max(12, int(real_font_size * 0.35))
+        _, base_cell = self._code_mono(real_font_size)
+        ratio = max(0.3, base_cell / float(max(1, real_font_size)))
+
+        index = 0
+        while index < len(items):
+            if not self._is_code_item(items[index]):
+                index += 1
+                continue
+            end = index
+            while end < len(items) and self._is_code_item(items[end]):
+                end += 1
+
+            block = items[index:end]
+            max_cells = max(1, max(self._code_cells(item) for item in block))
+            needed = int(text_area_width / (max_cells * ratio))
+            size = max(min_size, min(real_font_size, needed))
+
+            _, cell = self._code_mono(size)
+            fit_cells = max(8, int((text_area_width - 2) / max(1, cell)))
+            block = self._split_code_items(block, fit_cells)
+            for item in block:
+                item["code_size"] = size
+
+            items[index:end] = block
+            index += len(block)
+
+    def _last_word_break(self, line_segments: List[Tuple[TextSegment, int]],
+                         min_width: float) -> Tuple[int, int]:
+        """返回本行最后一个可断行位置：(下标, 该位置之前的宽度)。
+
+        纯 CJK 行每个宽字符都是断点，结果等价于逐字换行（无行为变化）；
+        拉丁文/标识符则退回到最近的空格、下划线或连字符之后。
+        """
+        acc = 0.0
+        best_index = 0
+        best_width = 0.0
+        for index, (seg, width) in enumerate(line_segments):
+            acc += width
+            text = seg.text
+            if len(text) == 1 and (text in _BREAK_AFTER or _char_cells(text) == 2):
+                if acc >= min_width:
+                    best_index = index + 1
+                    best_width = acc
+        if best_index >= len(line_segments):
+            return 0, 0
+        return best_index, int(best_width)
+
+    def _draw_code_block_bg(self, draw: ImageDraw.ImageDraw, top: int, bottom: int,
+                            left: int, right: int, scale: int) -> None:
+        """绘制整块代码背景（圆角矩形，圆角只在块的首尾）。"""
+        draw.rounded_rectangle([left, top - 2 * scale, right, bottom + 2 * scale],
+                               radius=6 * scale, fill=(245, 245, 245))
+
+    def _draw_code_line(self, draw: ImageDraw.ImageDraw, segments: List[Tuple[TextSegment, int]],
+                        x: int, y: int, size: int, line_height: int,
+                        text_rgb: Tuple[int, int, int]) -> None:
+        """按等宽列网格绘制一行代码：宽字符占 2 列，缺字回退到中文字体。"""
+        mono, cell = self._code_mono(size)
+        cjk_size = max(size, cell * 2)
+        cjk_font = self._load_font(cjk_size)
+        mono_h = self._get_font_height(mono, size)
+        cjk_h = self._get_font_height(cjk_font, cjk_size)
+
+        col = 0
+        run = ""
+        run_start = 0
+        for seg, _w in segments:
+            for ch in seg.text:
+                if _char_cells(ch) == 2:
+                    if run:
+                        draw.text((x + run_start * cell, y + (line_height - mono_h) // 2),
+                                  run, font=mono, fill=text_rgb)
+                        run = ""
+                    draw.text((x + col * cell, y + (line_height - cjk_h) // 2),
+                              ch, font=cjk_font, fill=text_rgb)
+                    col += 2
+                else:
+                    if not run:
+                        run_start = col
+                    run += ch
+                    col += 1
+        if run:
+            draw.text((x + run_start * cell, y + (line_height - mono_h) // 2),
+                      run, font=mono, fill=text_rgb)
 
     def _get_font_height(self, font: ImageFont.FreeTypeFont, fallback: int) -> int:
         """安全获取字体高度"""
@@ -823,6 +985,8 @@ class TextRenderer:
         lines: List[List[Tuple[TextSegment, int]]] = []
         current: List[Tuple[TextSegment, int]] = []
         current_width = 0
+        last_break = 0          # 最近一个可断行位置（下标）
+        last_break_width = 0    # 该位置之前的累计宽度
 
         for seg in segments:
             text = seg.text or ""
@@ -838,9 +1002,18 @@ class TextRenderer:
                     need_wrap = False
 
                 if need_wrap:
-                    lines.append(current)
-                    current = []
-                    current_width = 0
+                    # 优先在词边界断行，避免把标识符/URL 从中间劈开
+                    if (last_break > 0 and last_break < len(current)
+                            and last_break_width >= max_width * 0.4):
+                        lines.append(current[:last_break])
+                        current = current[last_break:]
+                        current_width -= last_break_width
+                    else:
+                        lines.append(current)
+                        current = []
+                        current_width = 0
+                    last_break = 0
+                    last_break_width = 0
 
                 current.append((TextSegment(
                     text=char,
@@ -852,6 +1025,11 @@ class TextRenderer:
                     is_image=seg.is_image,
                 ), char_width))
                 current_width += char_width
+
+                # 记录可断行位置：空格/标点之后，或任意宽字符之后
+                if char in _BREAK_AFTER or _char_cells(char) == 2:
+                    last_break = len(current)
+                    last_break_width = current_width
 
         if current:
             lines.append(current)

@@ -17,7 +17,9 @@ PLUGIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(PLUGIN))
 
 from core import renderer as renderer_mod  # noqa: E402
+from core.markdown import LineContext, parse_markdown  # noqa: E402
 from core.renderer import TextRenderer  # noqa: E402
+from core.styles import TextSegment  # noqa: E402
 
 FENCE = chr(96) * 3
 
@@ -70,6 +72,70 @@ class CodeBlockRenderTest(unittest.TestCase):
         ) as spy:
             self._render(text)
         self.assertGreaterEqual(spy.call_count, 1, "管道表格仍应走表格卡片渲染")
+
+
+    # --- 代码块列布局 ------------------------------------------------------
+    def test_wide_ascii_line_is_scaled_not_split(self):
+        line = "        ┌" + "─" * 21 + "┴" + "─" * 21 + "┐"
+        items = [renderer_mod._mk_item([(TextSegment(text=line, code_block=True, no_wrap=True), 0)])]
+        self.renderer._plan_code_blocks(items, 654, 48)
+        self.assertEqual(len(items), 1, "超宽代码行应整体缩放，而不是被折断")
+        self.assertLess(items[0]["code_size"], 48, "超宽行必须触发整体缩放")
+
+    def test_code_block_background_is_single_block(self):
+        with Image.open(self._render(_fenced(["a", "b", "c", "d"]))) as img:
+            rgb = img.convert("RGB")
+            width, height = rgb.size
+            px = rgb.load()
+            grey_rows = [y for y in range(height)
+                         if all(abs(px[width // 2, y][i] - 245) <= 3 for i in range(3))]
+        bands = 0
+        prev = None
+        for y in grey_rows:
+            if prev is None or y - prev > 1:
+                bands += 1
+            prev = y
+        self.assertEqual(bands, 1, "代码块背景必须是整块，而不是逐行碎片")
+
+    def test_code_block_cjk_uses_cjk_font(self):
+        class _Draw:
+            def __init__(self):
+                self.calls = []
+
+            def text(self, xy, text, font=None, fill=None):
+                self.calls.append((xy, text, font))
+
+        draw = _Draw()
+        seg = TextSegment(text="匹A", code_block=True, no_wrap=True)
+        self.renderer._draw_code_line(draw, [(seg, 0)], 0, 0, 22, 30, (0, 0, 0))
+        fonts = [font for _, _, font in draw.calls]
+        self.assertEqual(len({id(font) for font in fonts}), 2, "宽字符必须回退到中文字体")
+        x_positions = [xy[0] for xy, _, _ in draw.calls]
+        cell = self.renderer._code_mono(22)[1]
+        self.assertEqual(x_positions[1] - x_positions[0], 2 * cell, "宽字符应占 2 列")
+
+    # --- 表格单元格断行 ----------------------------------------------------
+    def test_table_code_value_breaks_at_underscore(self):
+        mono = self.renderer._load_mono_font(48)
+        seg = TextSegment(text="auto_redirect_mark", code=True)
+        max_width = sum(self.renderer._get_char_render_width(mono, c) for c in "auto_redirect_") + 4
+        lines = self.renderer.wrap_text_segments([seg], mono, mono, max_width)
+        joined = ["".join(s.text for s, _ in line) for line in lines]
+        self.assertEqual(joined[0], "auto_redirect_", "应优先在 _ 处断行，而不是劈开标识符")
+
+    # --- 行内代码 ----------------------------------------------------------
+    def test_inline_code_is_a_code_segment(self):
+        span = chr(96)
+        segments = parse_markdown("这是 " + span + "code" + span + " 测试", LineContext())
+        codes = [s for s in segments if s.code]
+        self.assertEqual([s.text for s in codes], ["code"])
+        self.assertFalse(any(span in s.text for s in segments), "反引号不应出现在输出文本中")
+
+    def test_unclosed_backtick_stays_literal(self):
+        span = chr(96)
+        segments = parse_markdown("孤立" + span + "反引号", LineContext())
+        self.assertEqual(len(segments), 1)
+        self.assertIn(span, segments[0].text)
 
 
 if __name__ == "__main__":

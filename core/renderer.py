@@ -261,8 +261,16 @@ class TextRenderer:
                     render_items.append(([], False, True, False, table_data))
                 continue
 
-            # 保留旧兼容分支
-            if md_segments and md_segments[0].no_wrap and md_segments[0].text:
+            # 保留旧兼容分支：只接受「旧式整表文本」（带 | 或 │ 的 no_wrap 片段）。
+            # 代码块片段同样带 no_wrap=True，若不排除会被 parse_table 误判成 1 列表格，
+            # 导致整段代码只剩首行，并被渲染成「字段：值」卡片（曾表现为 {： {）。
+            if (
+                md_segments
+                and md_segments[0].no_wrap
+                and md_segments[0].text
+                and not md_segments[0].code_block
+                and ("|" in md_segments[0].text or "│" in md_segments[0].text)
+            ):
                 table_data = parse_table(md_segments[0].text)
                 if table_data:
                     render_items.append(([], False, True, False, table_data))

@@ -64,6 +64,28 @@ EMOJI_FONT_DIRS = (
     "~/Library/Fonts",
 )
 
+# 等宽字体搜索目录（测试可替换）
+MONO_FONT_DIRS = (
+    "C:/Windows/Fonts",
+    "/usr/share/fonts",
+    "/usr/local/share/fonts",
+    "/System/Library/Fonts",
+    "/Library/Fonts",
+    "~/.fonts",
+    "~/.local/share/fonts",
+    "~/Library/Fonts",
+)
+
+# 常见的等宽字体文件名
+MONO_FONT_NAMES = (
+    "Consola.ttf", "Consolas.ttf",
+    "Courier New.ttf", "cour.ttf", "Courier.ttf",
+    "DejaVuSansMono.ttf", "LiberationMono-Regular.ttf", "NotoSansMono-Regular.ttf",
+    "SourceCodePro.ttf", "FiraCode.ttf", "JetBrainsMono-Regular.ttf",
+    "UbuntuMono-R.ttf", "RobotoMono-Regular.ttf", "Menlo.ttc", "Menlo.ttf",
+    "Monaco.ttf", "SFMono-Regular.otf", "Andale Mono.ttf",
+)
+
 # 常见的彩色 emoji 字体文件名
 EMOJI_FONT_NAMES = (
     "NotoColorEmoji.ttf",
@@ -106,6 +128,8 @@ class TextRenderer:
         )
         self._font_cache: Dict[str, ImageFont.FreeTypeFont] = {}
         self._mono_font_cache: Dict[str, ImageFont.FreeTypeFont] = {}
+        self._mono_grid_cache: Dict[Tuple[str, int], bool] = {}
+        self._warned_mono_fonts: set = set()
         self._char_width_cache: OrderedDict[Tuple[int, str, bool], int] = OrderedDict()
         self._char_width_cache_limit = max(1024, int(self._get_config("char_width_cache_limit", 8192)))
 
@@ -211,6 +235,28 @@ class TextRenderer:
         """等宽列宽（像素）。"""
         return self._code_mono(size)[1]
 
+    def _is_monospace_font(self, font: Optional[ImageFont.FreeTypeFont]) -> bool:
+        """判断字体是否等宽——列网格对齐的前提。
+
+        配置了非等宽字体（例如把中文衬线字体填进 mono_font_name）时，按列网格
+        排布会让 ASCII 与中文互相错位、"字号×列数"与实际字形宽度不符，最终表现
+        为代码块出现大洞、标点被甩到很远的位置。
+        """
+        if font is None:
+            return False
+        key = (getattr(font, "path", ""), getattr(font, "size", 0))
+        cached = self._mono_grid_cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            widths = [round(float(font.getlength(ch)), 1) for ch in "MiW1. "]
+        except Exception:
+            self._mono_grid_cache[key] = False
+            return False
+        is_mono = (max(widths) - min(widths)) <= 1.0
+        self._mono_grid_cache[key] = is_mono
+        return is_mono
+
     def _draw_mono_run(self, draw: ImageDraw.ImageDraw, segments: List[TextSegment],
                        x: int, baseline: int, size: int,
                        palette: Dict[str, Any]) -> int:
@@ -221,6 +267,9 @@ class TextRenderer:
         mono_top = baseline - self._font_ascent(mono)
         cjk_top = baseline - self._font_ascent(cjk_font)
         color = palette["code_text"]
+        # 等宽字体可以把整串交给 FreeType 一次画完；非等宽字体必须逐字落到列上，
+        # 否则整串的自然宽度与列网格不一致，后续字符会被甩到错误位置。
+        grid_font = self._is_monospace_font(mono)
 
         col = 0
         run = ""
@@ -229,7 +278,11 @@ class TextRenderer:
         def flush_run() -> None:
             nonlocal run
             if run:
-                draw.text((x + run_start * cell, mono_top), run, font=mono, fill=color)
+                if grid_font:
+                    draw.text((x + run_start * cell, mono_top), run, font=mono, fill=color)
+                else:
+                    for offset, ch in enumerate(run):
+                        draw.text((x + (run_start + offset) * cell, mono_top), ch, font=mono, fill=color)
                 run = ""
 
         for seg in segments:
@@ -266,51 +319,41 @@ class TextRenderer:
             if font_path.exists():
                 try:
                     font = ImageFont.truetype(str(font_path), size=size)
-                    self._mono_font_cache[cache_key] = font
-                    return font
+                    if self._is_monospace_font(font):
+                        self._mono_font_cache[cache_key] = font
+                        return font
+                    # 非等宽字体不能用于代码列网格，回退系统等宽字体
+                    if configured_font not in self._warned_mono_fonts:
+                        self._warned_mono_fonts.add(configured_font)
+                        logger.warning(
+                            f"[text2image-x] mono_font_name '{configured_font}' 不是等宽字体，"
+                            "代码块列对齐会错乱，已回退到系统等宽字体"
+                        )
                 except Exception:
                     pass  # 配置字体加载失败，继续尝试系统字体
 
-        # 系统字体名称列表（按优先级）
-        mono_font_names = [
-            "Consola.ttf", "Consolas.ttf",
-            "Courier New.ttf", "cour.ttf",
-            "SourceCodePro.ttf", "FiraCode.ttf",
-        ]
-
-        # 系统字体路径列表（按优先级）
-        system_font_paths = [
-            Path("C:/Windows/Fonts"),
-            Path("/usr/share/fonts"),
-            Path("/System/Library/Fonts"),
-            self.font_dir,  # 最后尝试 ziti 目录
-        ]
-
-        for font_dir in system_font_paths:
-            if not font_dir.exists():
+        for font_path in self._mono_font_candidates():
+            try:
+                if not font_path.is_file():
+                    continue
+            except OSError:
                 continue
-            for font_name in mono_font_names:
-                font_path = font_dir / font_name
-                if font_path.exists():
-                    try:
-                        font = ImageFont.truetype(str(font_path), size=size)
-                        self._mono_font_cache[cache_key] = font
-                        return font
-                    except Exception:
-                        continue
+            try:
+                font = ImageFont.truetype(str(font_path), size=size)
+            except Exception:
+                continue
+            if self._is_monospace_font(font):
+                self._mono_font_cache[cache_key] = font
+                return font
 
         self._mono_font_cache[cache_key] = None
         return None
 
-    def _load_emoji_font(self, size: int) -> Optional[ImageFont.FreeTypeFont]:
-        """加载彩色 emoji 字体
-
-        优先级: 配置字体 -> 已知文件名 -> 目录递归探测（发行版通常把 Noto 放在
-        fonts/truetype/noto 这类子目录）-> ziti 目录。
-        """
-        cache_key = f"emoji_{size}"
-        if cache_key in self._emoji_font_cache:
-            return self._emoji_font_cache[cache_key]
+    def _emoji_font_candidates(self) -> List[Path]:
+        """彩色 emoji 字体候选文件（含配置项），按渲染器实例缓存，避免每个字号重扫目录。"""
+        cached = getattr(self, "_emoji_candidates_cache", None)
+        if cached is not None:
+            return cached
 
         candidates: List[Path] = []
         seen = set()
@@ -337,10 +380,8 @@ class TextRenderer:
                     continue
             except OSError:
                 continue
-
             for font_name in EMOJI_FONT_NAMES:
                 _add(search_dir / font_name)
-
             for pattern in ("*[Ee]moji*.ttf", "*[Ee]moji*.ttc", "*[Ee]moji*.otf"):
                 try:
                     matched = 0
@@ -351,6 +392,80 @@ class TextRenderer:
                             break
                 except OSError:
                     continue
+
+        self._emoji_candidates_cache = candidates
+        return candidates
+
+    def _mono_font_candidates(self) -> List[Path]:
+        """等宽字体候选文件（按优先级），结果按渲染器实例缓存。
+
+        目录递归只在首次调用时做一遍；否则每个字号都会重新扫描系统字体目录。
+        """
+        cached = getattr(self, "_mono_candidates_cache", None)
+        if cached is not None:
+            return cached
+
+        candidates: List[Path] = []
+        seen = set()
+
+        def _add(path: Optional[Path]) -> None:
+            if path is not None and path not in seen:
+                seen.add(path)
+                candidates.append(path)
+
+        search_dirs: List[Path] = [self.font_dir]  # 最后尝试 ziti 目录
+        for raw_dir in MONO_FONT_DIRS:
+            try:
+                search_dirs.append(Path(raw_dir).expanduser())
+            except Exception:
+                continue
+
+        for search_dir in search_dirs:
+            try:
+                if not search_dir.is_dir():
+                    continue
+            except OSError:
+                continue
+            for font_name in MONO_FONT_NAMES:
+                _add(search_dir / font_name)
+            for pattern in ("*[Mm]ono*.ttf", "*[Mm]ono*.ttc", "*[Mm]ono*.otf"):
+                try:
+                    matched = 0
+                    for found in search_dir.rglob(pattern):
+                        _add(found)
+                        matched += 1
+                        if matched >= 8:
+                            break
+                except OSError:
+                    continue
+
+        self._mono_candidates_cache = candidates
+        return candidates
+
+    def _load_emoji_font(self, size: int) -> Optional[ImageFont.FreeTypeFont]:
+        """加载彩色 emoji 字体
+
+        优先级: 配置字体 -> 已知文件名 -> 目录递归探测（发行版通常把 Noto 放在
+        fonts/truetype/noto 这类子目录）-> ziti 目录。
+        """
+        cache_key = f"emoji_{size}"
+        if cache_key in self._emoji_font_cache:
+            return self._emoji_font_cache[cache_key]
+
+        candidates: List[Path] = []
+        seen = set()
+
+        def _add(path: Optional[Path]) -> None:
+            if path is not None and path not in seen:
+                seen.add(path)
+                candidates.append(path)
+
+        configured_font = self._get_config("emoji_font_name", "")
+        if configured_font:
+            _add(self.font_dir / configured_font)
+
+        for cached_path in self._emoji_font_candidates():
+            _add(cached_path)
 
         for font_path in candidates:
             try:
@@ -921,9 +1036,11 @@ class TextRenderer:
     def _code_mono(self, size: int) -> Tuple[ImageFont.FreeTypeFont, int]:
         """代码块等宽字体与单列宽度（像素）。"""
         mono = self._load_mono_font(size)
-        if mono is None:
-            mono = self._load_font(size)
-        return mono, max(1, int(round(mono.getlength("M"))))
+        if mono is not None and self._is_monospace_font(mono):
+            return mono, max(1, int(round(mono.getlength("M"))))
+        # 没有可用等宽字体：退回正文字体，逐字按列摆放（不再整串绘制）
+        fallback = self._load_font(size)
+        return fallback, max(1, int(round(fallback.getlength("M"))))
 
     def _code_line_height(self, size: int) -> int:
         """代码块行高：略大于字号，保持整块紧凑。"""

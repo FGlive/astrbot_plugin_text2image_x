@@ -104,7 +104,7 @@
   "mono_font_name": {
     "type": "string",
     "description": "等宽字体文件名",
-    "hint": "代码块专用字体，文件需放置于 ziti 目录，支持 .otf/.ttf/.ttc 格式。留空、文件不存在或加载失败时自动回退到系统字体（Consolas/Courier New 等）",
+    "hint": "代码块专用字体，文件需放置于 ziti 目录，支持 .otf/.ttf/.ttc 格式。必须是等宽字体（中文字体等比例字体不支持，会被自动忽略并回退）；留空、文件不存在或非等宽时自动回退到系统等宽字体（Consolas / DejaVu Sans Mono / Menlo 等，会递归搜索字体目录）",
     "default": ""
   },
   "emoji_cache_dir": {

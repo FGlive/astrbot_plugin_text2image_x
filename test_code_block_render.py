@@ -139,5 +139,62 @@ class CodeBlockRenderTest(unittest.TestCase):
         self.assertIn(span, segments[0].text)
 
 
+    # --- 等宽字体校验（列网格前提） -----------------------------------
+    def test_non_monospace_font_is_detected(self):
+        serif = self.renderer._load_font(48)
+        self.assertFalse(self.renderer._is_monospace_font(serif), "中文衬线字体不应被当成等宽字体")
+        mono = self.renderer._load_mono_font(48)
+        if mono is not None:
+            self.assertTrue(self.renderer._is_monospace_font(mono))
+
+    def test_non_monospace_configured_font_is_rejected(self):
+        cfg = _cfg()
+        cfg["mono_font_name"] = "LXGWWenKai-Regular.ttf"  # 中文比例字体
+        renderer = TextRenderer(cfg, PLUGIN / "ziti")
+        mono = renderer._load_mono_font(48)
+        self.assertIsNotNone(mono, "配置了非等宽字体时应回退到系统等宽字体")
+        self.assertNotIn("LXGW", Path(mono.path).name, "非等宽字体不能用于代码列网格")
+
+    def test_mono_font_discovery_walks_subdirectories(self):
+        source = Path("C:/Windows/Fonts/Consola.ttf")
+        if not source.exists():
+            self.skipTest("本机没有 Consolas 字体样本")
+        import shutil
+        import tempfile
+
+        tmp = Path(tempfile.mkdtemp(prefix="t2i_mono_"))
+        old_dirs = renderer_mod.MONO_FONT_DIRS
+        try:
+            nested = tmp / "fonts" / "truetype" / "dejavu"
+            nested.mkdir(parents=True)
+            shutil.copy2(source, nested / "DejaVuSansMono.ttf")
+            renderer_mod.MONO_FONT_DIRS = (str(tmp / "fonts"),)
+            renderer = TextRenderer(_cfg(), tmp / "empty_ziti")
+            mono = renderer._load_mono_font(48)
+        finally:
+            renderer_mod.MONO_FONT_DIRS = old_dirs
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertIsNotNone(mono, "应能在 fonts/truetype/dejavu 子目录里找到等宽字体")
+
+    def test_non_mono_fallback_draws_char_by_char_on_grid(self):
+        renderer = TextRenderer(_cfg(), PLUGIN / "ziti")
+        renderer._load_mono_font = lambda size: None  # 完全没有等宽字体
+        palette = renderer._build_palette((255, 255, 255), (51, 51, 51), 2)
+
+        class _Draw:
+            def __init__(self):
+                self.calls = []
+
+            def text(self, xy, text, font=None, fill=None, **kwargs):
+                self.calls.append((xy, text))
+
+        draw = _Draw()
+        renderer._draw_mono_run(draw, [TextSegment(text="ab", code_block=True)], 10, 100, 48, palette)
+        xs = [xy[0] for xy, _ in draw.calls]
+        cell = renderer._code_cell(48)
+        self.assertEqual(len(xs), 2, "非等宽兜底必须逐字落列，不能整串绘制")
+        self.assertEqual(xs[0], 10)
+        self.assertEqual(xs[1] - xs[0], cell)
+
 if __name__ == "__main__":
     unittest.main()

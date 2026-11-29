@@ -54,6 +54,9 @@ class _FakeResponse:
         return False
 
 
+BUNDLED_FONT = PLUGIN / "ziti" / "NotoColorEmoji.ttf"
+
+
 class EmojiFallbackTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="t2i_emoji_test_"))
@@ -148,6 +151,49 @@ class EmojiFallbackTest(unittest.TestCase):
             img = self.handler.render_emoji("😀", 52)
         self.assertIsNotNone(img)
         self.assertNotIn("😀", self.handler._failed, "下载成功后应清除失败标记")
+
+    # --- 内置字体 ------------------------------------------------------
+    def test_bundled_emoji_font_found_and_uses_native_strike(self):
+        if not BUNDLED_FONT.exists():
+            self.skipTest("仓库未内置 NotoColorEmoji.ttf")
+        font = self.renderer._load_emoji_font(52)
+        self.assertIsNotNone(font, "应优先命中 ziti/NotoColorEmoji.ttf")
+        self.assertEqual(Path(font.path).name, "NotoColorEmoji.ttf")
+        self.assertEqual(font.size, 109, "CBDT 位图字体只有 109 strike，需按原生尺寸加载后缩放")
+
+    def test_bundled_font_renders_color_at_body_size(self):
+        if not BUNDLED_FONT.exists():
+            self.skipTest("仓库未内置 NotoColorEmoji.ttf")
+        font = self.renderer._load_emoji_font(52)
+        img = self.handler.render_emoji("😀", 52, fallback_font=font)
+        self.assertIsNotNone(img)
+        self.assertEqual(img.size, (52, 52))
+        coloured = sum(
+            1
+            for r, g, b, a in (img.get_flattened_data() if hasattr(img, "get_flattened_data") else img.getdata())
+            if a > 30 and max(r, g, b) - min(r, g, b) > 40
+        )
+        self.assertGreater(coloured, 0, "缩放到正文字号后仍应是彩色 emoji")
+
+    def test_offline_render_uses_bundled_font(self):
+        if not BUNDLED_FONT.exists():
+            self.skipTest("仓库未内置 NotoColorEmoji.ttf")
+        cfg = dict(self.cfg)
+        cfg["emoji_cache_dir"] = str(self.tmp / "cache5")
+        with mock.patch.object(emoji_mod, "urlopen", side_effect=URLError("no network")):
+            renderer = TextRenderer(cfg, PLUGIN / "ziti")
+            path = renderer.render("离线渲染 😀 ❤️ 结尾")
+        with Image.open(path) as img:
+            rgb = img.convert("RGB")
+            coloured = sum(
+                1 for r, g, b in rgb.get_flattened_data() if max(r, g, b) - min(r, g, b) > 40
+            )
+            old_grey = sum(
+                1
+                for r, g, b in rgb.get_flattened_data()
+                if abs(r - 218) <= 3 and abs(g - 218) <= 3 and abs(b - 218) <= 3
+            )
+        self.assertGreater(coloured, 0, "断网时也必须用内置字体画出彩色 emoji")
 
     # --- 字体渲染与渲染器兜底 -------------------------------------------
     def test_font_render_downscales_native_strike(self):

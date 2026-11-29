@@ -122,20 +122,20 @@
   "emoji_failed_ttl": {
     "type": "int",
     "description": "Emoji 失败缓存 TTL（秒）",
-    "hint": "下载失败的 emoji 在此时间内不再重复请求，避免反复失败。默认 3600 秒（1 小时）。",
+    "hint": "仅当所有 CDN 源都返回 404（该表情确实不存在）时才按此 TTL 长期缓存；网络超时等临时失败只在内存缓存 30-120 秒后自动重试，下载成功会清除失败标记。默认 3600 秒。",
     "default": 3600
   },
   "emoji_mode": {
     "type": "string",
     "description": "Emoji 加载模式",
-    "hint": "cdn=仅使用 Twemoji CDN；auto=优先 CDN，失败时回退本地彩色 emoji 字体；font=完全禁用网络，仅使用本地彩色 emoji 字体。",
+    "hint": "cdn=仅使用 Twemoji CDN（失败后只能用正文字体绘制，可能显示方框）；auto=优先 CDN，失败时回退本地彩色 emoji 字体（推荐）；font=完全禁用网络，仅使用本地彩色 emoji 字体。",
     "default": "auto",
     "options": ["cdn", "auto", "font"]
   },
   "emoji_font_name": {
     "type": "string",
     "description": "本地彩色 emoji 字体文件名",
-    "hint": "将彩色 emoji 字体（如 NotoColorEmoji.ttf / TwemojiMozilla.ttf / Apple Color Emoji.ttc）放入 ziti 目录并填写文件名；留空则自动探测系统字体。",
+    "hint": "将彩色 emoji 字体（如 NotoColorEmoji.ttf / TwemojiMozilla.ttf / Apple Color Emoji.ttc）放入 ziti 目录并填写文件名；留空则自动探测系统字体目录（含子目录递归查找与 ~/.fonts 等路径），位图字体按固定 strike 加载后再缩放。",
     "default": ""
   },
   "char_width_cache_limit": {

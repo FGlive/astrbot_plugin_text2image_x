@@ -6,6 +6,7 @@ from collections import OrderedDict
 from io import BytesIO
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import emoji
@@ -24,6 +25,27 @@ except Exception:  # 兼容独立测试/未安装 AstrBot 的环境
         handler.setFormatter(logging.Formatter("%(levelname)s - %(message)s"))
         logger.addHandler(handler)
         logger.setLevel(logging.INFO)
+
+
+def _is_emoji_presentation(cluster: str) -> bool:
+    """返回值决定一个 grapheme cluster 是否进入彩色 emoji 渲染路径。
+
+    只接受 fully-qualified（status == 2）的 emoji。©/®/™/↔/❤/☺ 这类
+    text-presentation 符号（status == 4）在 Unicode 里是 emoji，但正常排版
+    应按普通文字绘制——否则正文里的版权/商标符号会被当成 emoji，一旦 CDN
+    不可达就变成占位框。
+    """
+    if not emoji.is_emoji(cluster):
+        return False
+
+    data_map = getattr(emoji, "EMOJI_DATA", None)
+    if not data_map:
+        return True  # 旧版本 emoji 库没有 EMOJI_DATA，退回旧行为
+
+    data = data_map.get(cluster) or data_map.get(cluster[0])
+    if not data:
+        return True
+    return data.get("status") == 2
 
 
 class EmojiHandler:
@@ -83,6 +105,10 @@ class EmojiHandler:
         self._last_failed_cleanup = 0.0
         self._load_failed_cache()
 
+        # 仅内存的“短时失败”缓存：网络抖动不应像 404 一样粘住一小时
+        self._transient: Dict[str, float] = {}
+        self._transient_ttl = max(30, min(self._failed_ttl, 120))
+
         # 占位图按尺寸缓存
         self._placeholders: Dict[int, Image.Image] = {}
 
@@ -101,7 +127,7 @@ class EmojiHandler:
         plain_buf: List[str] = []
 
         for cluster in grapheme.graphemes(text):
-            if emoji.is_emoji(cluster):
+            if _is_emoji_presentation(cluster):
                 if plain_buf:
                     result.extend(self._split_separators("".join(plain_buf)))
                     plain_buf = []
@@ -155,22 +181,18 @@ class EmojiHandler:
 
         # font 模式：完全不走网络
         if self._mode == "font":
-            img = self._try_font_fallback(emoji_text, size, fallback_font)
-            if img is not None:
-                self._remember_cache(cache_key, img)
-                return img.copy()
-            return self._get_placeholder(size).copy()
+            return self._degrade(emoji_text, size, fallback_font)
 
-        # 2. 持久失败缓存检查
+        # 2. 失败缓存检查：永久失败（404）与网络类失败（短 TTL）分开
         failed_time = self._failed.get(emoji_text)
         if failed_time is not None and now - failed_time < self._failed_ttl:
-            logger.debug(f"[Emoji] 失败缓存命中: {repr(emoji_text)} (TTL 未过期)")
-            if self._mode == "auto":
-                img = self._try_font_fallback(emoji_text, size, fallback_font)
-                if img is not None:
-                    return img.copy()
-                return self._get_placeholder(size).copy()
-            return None
+            logger.debug(f"[Emoji] 永久失败缓存命中: {repr(emoji_text)} (TTL 未过期)")
+            return self._degrade(emoji_text, size, fallback_font)
+
+        transient_time = self._transient.get(emoji_text)
+        if transient_time is not None and now - transient_time < self._transient_ttl:
+            logger.debug(f"[Emoji] 短时失败缓存命中: {repr(emoji_text)}")
+            return self._degrade(emoji_text, size, fallback_font)
 
         # 3. 磁盘缓存
         codepoints = '_'.join(f'{ord(c):04X}' for c in emoji_text)
@@ -192,12 +214,19 @@ class EmojiHandler:
         last_error = None
         headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
 
+        only_404 = True
+
         for url in urls:
             try:
                 req = Request(url, headers=headers)
                 with urlopen(req, timeout=self._timeout) as response:
                     img_data = response.read()
                 img = Image.open(BytesIO(img_data)).convert("RGBA").resize((size, size), Image.LANCZOS)
+
+                # 下载成功：清掉失败标记，避免“恢复后仍然出占位图”
+                if self._failed.pop(emoji_text, None) is not None:
+                    self._save_failed_cache(now)
+                self._transient.pop(emoji_text, None)
 
                 self._remember_cache(cache_key, img)
                 try:
@@ -209,27 +238,37 @@ class EmojiHandler:
                 return img.copy()
             except Exception as e:
                 last_error = e
+                if not (isinstance(e, HTTPError) and getattr(e, "code", None) == 404):
+                    only_404 = False
                 logger.debug(f"[Emoji] CDN 下载失败: {url} - {e}")
                 continue
 
-        # 5. 记录失败时间戳
+        # 5. 记录失败：仅当所有源都返回 404 才视为永久缺失；其余按短 TTL 重试
         codepoints_str = ' '.join(f'U+{ord(c):04X}' for c in emoji_text)
-        logger.warning(f"[Emoji] 获取失败: {repr(emoji_text)} ({codepoints_str}) - {last_error}")
-        self._failed[emoji_text] = now
-        self._save_failed_cache(now)
+        if only_404:
+            logger.warning(f"[Emoji] 获取失败(永久): {repr(emoji_text)} ({codepoints_str}) - {last_error}")
+            self._failed[emoji_text] = now
+            self._save_failed_cache(now)
+        else:
+            logger.warning(f"[Emoji] 获取失败(临时): {repr(emoji_text)} ({codepoints_str}) - {last_error}")
+            self._transient[emoji_text] = now
 
         # 6. 本地字体兜底 / 占位图 / cdn 模式返回 None
-        if self._mode == "auto":
-            img = self._try_font_fallback(emoji_text, size, fallback_font)
-            if img is not None:
-                return img.copy()
-            return self._get_placeholder(size).copy()
-
-        return None
+        return self._degrade(emoji_text, size, fallback_font)
 
     # ------------------------------------------------------------------ #
     # 本地字体 / 占位图辅助
     # ------------------------------------------------------------------ #
+
+    def _degrade(self, emoji_text: str, size: int,
+                 fallback_font: Optional[ImageFont.FreeTypeFont]) -> Optional[Image.Image]:
+        """网络路径不可用时的降级：本地彩色字体 → 占位图（cdn 模式返回 None）。"""
+        if self._mode in {"auto", "font"}:
+            img = self._try_font_fallback(emoji_text, size, fallback_font)
+            if img is not None:
+                return img.copy()
+            return self._get_placeholder(size).copy()
+        return None
 
     def _try_font_fallback(self, emoji_text: str, size: int,
                            fallback_font: Optional[ImageFont.FreeTypeFont]) -> Optional[Image.Image]:
@@ -258,49 +297,48 @@ class EmojiHandler:
             else:
                 height = size
 
-            img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+            # 位图 emoji 字体（CBDT/CBLC，如 NotoColorEmoji）只能按固定 strike 尺寸加载，
+            # 因此先画到原生尺寸画布，再缩放到目标尺寸，避免直接按目标尺寸加载失败或被裁切。
+            native = int(getattr(font, "size", size) or size)
+            canvas_size = max(size, native)
+            img = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
             draw = ImageDraw.Draw(img)
 
-            x = max(0, (size - width) // 2)
-            y = max(0, (size - height) // 2)
+            x = max(0, (canvas_size - width) // 2)
+            y = max(0, (canvas_size - height) // 2)
 
             draw.text((x, y), emoji_text, font=font, embedded_color=True)
+            if canvas_size != size:
+                img = img.resize((size, size), Image.LANCZOS)
             return img
         except Exception as e:
             logger.debug(f"[Emoji] 本地字体渲染失败: {repr(emoji_text)} - {e}")
             return None
 
     def _get_placeholder(self, size: int) -> Image.Image:
-        """生成一个统一的占位图，避免布局塌陷"""
+        """生成中性占位块（保持布局占位，但不再画"?"）。
+
+        以前这里画一个问号，用户会误以为是主字体缺字形；实际上它是 emoji
+        图片没取到时的兜底块。改用半透明灰块，只表达“这里是一张缺失的图”。
+        """
         if size in self._placeholders:
             return self._placeholders[size]
 
         img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
-        pad = max(2, size // 8)
-        color = (180, 180, 180, 255)
-        radius = max(2, size // 8)
-        width = max(1, size // 24)
+        pad = max(1, size // 10)
+        radius = max(2, size // 6)
+        fill = (150, 150, 150, 26)
+        outline = (150, 150, 150, 90)
+        line_width = max(1, size // 22)
 
         draw.rounded_rectangle(
             [pad, pad, size - pad, size - pad],
             radius=radius,
-            outline=color,
-            width=width,
+            fill=fill,
+            outline=outline,
+            width=line_width,
         )
-
-        try:
-            font = ImageFont.load_default()
-            text = "?"
-            bbox = font.getbbox(text)
-            if bbox:
-                tw = bbox[2] - bbox[0]
-                th = bbox[3] - bbox[1]
-                tx = (size - tw) // 2
-                ty = (size - th) // 2
-                draw.text((tx, ty), text, font=font, fill=color)
-        except Exception:
-            pass
 
         self._placeholders[size] = img
         return img

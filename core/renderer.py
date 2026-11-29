@@ -52,6 +52,31 @@ def _mk_item(segments, is_empty=False, is_table=False, is_hr=False, table_data=N
     }
 
 
+# 本地彩色 emoji 字体的搜索目录（测试可替换）
+EMOJI_FONT_DIRS = (
+    "C:/Windows/Fonts",
+    "/usr/share/fonts",
+    "/usr/local/share/fonts",
+    "/System/Library/Fonts",
+    "/Library/Fonts",
+    "~/.fonts",
+    "~/.local/share/fonts",
+    "~/Library/Fonts",
+)
+
+# 常见的彩色 emoji 字体文件名
+EMOJI_FONT_NAMES = (
+    "NotoColorEmoji.ttf",
+    "NotoColorEmoji-Regular.ttf",
+    "NotoColorEmoji.ttc",
+    "TwemojiMozilla.ttf",
+    "Segoe UI Emoji.ttf",
+    "seguiemj.ttf",
+    "Apple Color Emoji.ttc",
+    "Apple Color Emoji.ttf",
+)
+
+
 class TextRenderer:
     """文本渲染器"""
 
@@ -280,50 +305,87 @@ class TextRenderer:
     def _load_emoji_font(self, size: int) -> Optional[ImageFont.FreeTypeFont]:
         """加载彩色 emoji 字体
 
-        优先级: 配置字体 -> 系统字体探测 -> ziti 目录探测
+        优先级: 配置字体 -> 已知文件名 -> 目录递归探测（发行版通常把 Noto 放在
+        fonts/truetype/noto 这类子目录）-> ziti 目录。
         """
         cache_key = f"emoji_{size}"
         if cache_key in self._emoji_font_cache:
             return self._emoji_font_cache[cache_key]
 
+        candidates: List[Path] = []
+        seen = set()
+
+        def _add(path: Optional[Path]) -> None:
+            if path is not None and path not in seen:
+                seen.add(path)
+                candidates.append(path)
+
         configured_font = self._get_config("emoji_font_name", "")
-        candidates = []
-
         if configured_font:
-            candidates.append(self.font_dir / configured_font)
+            _add(self.font_dir / configured_font)
 
-        system_font_paths = [
-            Path("C:/Windows/Fonts"),
-            Path("/usr/share/fonts"),
-            Path("/System/Library/Fonts"),
-            self.font_dir,
-        ]
-        system_font_names = [
-            "NotoColorEmoji.ttf",
-            "NotoColorEmoji-Regular.ttf",
-            "TwemojiMozilla.ttf",
-            "Segoe UI Emoji.ttf",
-            "seguiemj.ttf",
-            "Apple Color Emoji.ttc",
-            "Apple Color Emoji.ttf",
-        ]
-
-        for font_dir in system_font_paths:
-            if not font_dir.exists():
+        search_dirs: List[Path] = [self.font_dir]
+        for raw_dir in EMOJI_FONT_DIRS:
+            try:
+                search_dirs.append(Path(raw_dir).expanduser())
+            except Exception:
                 continue
-            for font_name in system_font_names:
-                candidates.append(font_dir / font_name)
 
-        for font_path in candidates:
-            if font_path.exists():
+        for search_dir in search_dirs:
+            try:
+                if not search_dir.is_dir():
+                    continue
+            except OSError:
+                continue
+
+            for font_name in EMOJI_FONT_NAMES:
+                _add(search_dir / font_name)
+
+            for pattern in ("*[Ee]moji*.ttf", "*[Ee]moji*.ttc", "*[Ee]moji*.otf"):
                 try:
-                    font = ImageFont.truetype(str(font_path), size=size)
-                    self._emoji_font_cache[cache_key] = font
-                    return font
-                except Exception:
+                    matched = 0
+                    for found in search_dir.rglob(pattern):
+                        _add(found)
+                        matched += 1
+                        if matched >= 8:
+                            break
+                except OSError:
                     continue
 
+        for font_path in candidates:
+            try:
+                if not font_path.is_file():
+                    continue
+            except OSError:
+                continue
+            font = self._try_load_emoji_font_file(font_path, size)
+            if font is not None:
+                self._emoji_font_cache[cache_key] = font
+                logger.info(f"[Emoji] 使用本地 emoji 字体: {font_path} (strike={getattr(font, 'size', size)})")
+                return font
+
+        logger.warning(
+            "[Emoji] 未找到可用的本地 emoji 字体：网络失败时只能显示占位块。"
+            "可在 ziti 目录放置 NotoColorEmoji.ttf，或用 emoji_font_name 指定字体文件。"
+        )
         self._emoji_font_cache[cache_key] = None
+        return None
+
+    def _try_load_emoji_font_file(self, path: Path, size: int) -> Optional[ImageFont.FreeTypeFont]:
+        """加载 emoji 字体文件。
+
+        位图字体（CBDT/CBLC，如 NotoColorEmoji.ttf）只提供固定 strike 尺寸，
+        用任意 size 加载会抛 "invalid pixel size"，因此按已知 strike 尺寸重试。
+        """
+        probe_sizes = [size]
+        for strike in (109, 128, 96, 64, 48, 32):
+            if strike != size:
+                probe_sizes.append(strike)
+        for probe in probe_sizes:
+            try:
+                return ImageFont.truetype(str(path), size=probe)
+            except Exception:
+                continue
         return None
 
     def _hex_to_rgb(self, color_value: str, fallback: str = "#ffffff") -> Tuple[int, int, int]:

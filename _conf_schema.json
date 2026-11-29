@@ -98,8 +98,8 @@
   "font_name": {
     "type": "string",
     "description": "主字体文件名",
-    "hint": "字体文件需放置于 ziti 目录，支持 .otf/.ttf/.ttc 格式。留空或文件不存在时使用默认字体 Source_Han_Serif_SC_Light_Light.otf",
-    "default": "Source_Han_Serif_SC_Light_Light.otf"
+    "hint": "字体文件需放置于 ziti 目录，支持 .otf/.ttf/.ttc 格式。默认使用内置的 LXGWWenKai-Regular.ttf（LXGW 文楷）；留空或文件不存在时按 LXGW 文楷 -> Source Han Serif 顺序回退",
+    "default": "LXGWWenKai-Regular.ttf"
   },
   "mono_font_name": {
     "type": "string",

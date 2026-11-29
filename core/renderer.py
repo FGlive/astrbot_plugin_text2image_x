@@ -145,9 +145,10 @@ class TextRenderer:
         if cache_key in self._font_cache:
             return self._font_cache[cache_key]
 
-        # 从配置获取字体文件名，默认使用 Source Han Serif
-        configured_font = self._get_config("font_name", "Source_Han_Serif_SC_Light_Light.otf")
-        default_font = "Source_Han_Serif_SC_Light_Light.otf"
+        # 从配置获取字体文件名，默认使用 ziti 内置的 LXGW 文楷
+        configured_font = self._get_config("font_name", "LXGWWenKai-Regular.ttf")
+        # 内置字体兜底顺序：LXGW 文楷 -> Source Han Serif（两者都随插件分发）
+        bundled_defaults = ("LXGWWenKai-Regular.ttf", "Source_Han_Serif_SC_Light_Light.otf")
 
         # 粗体优先使用配置的粗体字体文件（不存在时继续用常规字体 + 描边模拟）
         candidates: List[str] = []
@@ -157,8 +158,7 @@ class TextRenderer:
                 candidates.append(bold_font)
         if configured_font:
             candidates.append(configured_font)
-        if default_font:
-            candidates.append(default_font)
+        candidates.extend(bundled_defaults)
 
         for font_name in candidates:
             font_path = self.font_dir / font_name

@@ -149,5 +149,24 @@
     "description": "隐藏表格第一列字段名",
     "hint": "开启后，表格转列表渲染时隐藏第一列的字段名标签（如“游戏：”），仅显示第一列内容。",
     "default": false
+  },
+  "output_format": {
+    "type": "string",
+    "description": "输出图片格式",
+    "hint": "png=文字边缘最锐利（体积较大）；jpeg/webp=体积更小、适合弱网。默认 png。",
+    "default": "png",
+    "options": ["png", "jpeg", "webp"]
+  },
+  "output_quality": {
+    "type": "int",
+    "description": "有损格式压缩质量（1-100）",
+    "hint": "仅 output_format 为 jpeg/webp 时生效，默认 95，并使用 4:4:4 无色度抽样以保持文字清晰。",
+    "default": 95
+  },
+  "bold_font_name": {
+    "type": "string",
+    "description": "粗体字体文件名",
+    "hint": "留空则用描边模拟粗体；若 ziti 目录里有真正的粗体字体（如 NotoSansSC-Bold.otf），填写文件名可获得更标准的字重。",
+    "default": ""
   }
 }

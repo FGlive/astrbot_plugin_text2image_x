@@ -35,6 +35,87 @@ class LineContext:
     em_pending_bold_close: bool = False
 
 
+_HEADING_RE = re.compile(r'^(#{1,6})\s+(.+)$')
+_UNORDERED_RE = re.compile(r'^(\s*)([*+-])\s+(.+)$')
+_ORDERED_RE = re.compile(r'^(\s*)(\d+)\.\s+(.+)$')
+
+
+def _flush_table(ctx: LineContext) -> list[TextSegment]:
+    """结束当前表格并返回其序列化片段（无表格时返回空列表）。"""
+    if not ctx.in_table:
+        return []
+    table_segments = _serialize_table(ctx)
+    ctx.in_table = False
+    ctx.table_rows.clear()
+    ctx.table_header_parsed = False
+    return table_segments
+
+
+def _reset_emphasis(ctx: LineContext) -> None:
+    """段落边界复位跨行强调状态，避免未闭合标记污染后续段落。"""
+    ctx.em_open_bold = False
+    ctx.em_open_italic = False
+    ctx.em_open_strike = False
+    ctx.em_pending_bold_close = False
+
+
+def _split_quote_marker(text: str) -> tuple[int, str]:
+    """拆出引用深度与剩余内容：'> a' -> (1, 'a')，'>> a' -> (2, 'a')。"""
+    depth = 0
+    rest = text
+    while rest.startswith('>'):
+        depth += 1
+        rest = rest[1:]
+    return depth, rest.lstrip()
+
+
+def _parse_block_line(text: str, ctx: LineContext) -> list[TextSegment]:
+    """解析单行块级语法：标题 / 无序列表 / 有序列表 / 普通行。"""
+    heading_match = _HEADING_RE.match(text)
+    if heading_match:
+        _reset_emphasis(ctx)
+        level = len(heading_match.group(1))
+        segments = _parse_inline_styles_with_autoclose(heading_match.group(2), ctx)
+        for seg in segments:
+            seg.heading = level
+        return segments
+
+    unordered_match = _UNORDERED_RE.match(text)
+    if unordered_match:
+        indent = unordered_match.group(1)
+        segments = _parse_inline_styles_with_autoclose(unordered_match.group(3), ctx)
+        for seg in segments:
+            seg.list_item = True
+            seg.list_ordered = False
+            seg.list_level = len(indent) // 2
+        return segments
+
+    ordered_match = _ORDERED_RE.match(text)
+    if ordered_match:
+        indent = ordered_match.group(1)
+        segments = _parse_inline_styles_with_autoclose(ordered_match.group(3), ctx)
+        for seg in segments:
+            seg.list_item = True
+            seg.list_ordered = True
+            seg.list_level = len(indent) // 2
+            seg.list_index = int(ordered_match.group(2))
+        return segments
+
+    return _parse_inline_styles_with_autoclose(text, ctx)
+
+
+def _parse_single_line(text: str, ctx: LineContext) -> list[TextSegment]:
+    """解析单个非结构性行（引用可嵌套，引用内仍按块级语法解析）。"""
+    if text.startswith('>'):
+        depth, rest = _split_quote_marker(text)
+        segments = _parse_block_line(rest, ctx)
+        for seg in segments:
+            seg.quote = True
+            seg.quote_depth = depth
+        return segments
+    return _parse_block_line(text, ctx)
+
+
 def parse_markdown(text: str, ctx: LineContext = None) -> list[TextSegment]:
     """
     解析 Markdown 行为样式片段列表
@@ -43,10 +124,7 @@ def parse_markdown(text: str, ctx: LineContext = None) -> list[TextSegment]:
     if ctx is None:
         ctx = LineContext()
 
-    if not text:
-        return []
-
-    # 处理代码块
+    # 代码块内：先于空行判断，保证代码块里的空行不被丢弃
     if ctx.in_code_block:
         if text.strip() == '```':
             ctx.in_code_block = False
@@ -59,37 +137,31 @@ def parse_markdown(text: str, ctx: LineContext = None) -> list[TextSegment]:
                 segments.append(TextSegment(text=line, code_block=True, no_wrap=True))
                 segments.append(TextSegment(text="", is_newline=True))
             return segments
-        else:
-            ctx.code_lines.append(text)
-            return []
+        ctx.code_lines.append(text)
+        return []
 
-    # 检查代码块开始
+    # 空行 = 段落边界：先结束未收尾的表格，再复位跨行强调状态
+    if not text or not text.strip():
+        flushed = _flush_table(ctx)
+        _reset_emphasis(ctx)
+        return flushed
+
+    # 检查代码块开始（先结束未收尾的表格，避免表格被排到代码块之后）
     code_block_match = re.match(r'^```(\w*)\s*$', text)
     if code_block_match:
+        flushed = _flush_table(ctx)
+        _reset_emphasis(ctx)
         ctx.in_code_block = True
         ctx.code_block_lang = code_block_match.group(1)
-        # 代码块内禁用自动闭合，进入代码块时重置跨行状态
-        ctx.em_open_bold = False
-        ctx.em_open_italic = False
-        ctx.em_open_strike = False
-        ctx.em_pending_bold_close = False
-        return []
+        return flushed
 
     # 检查分割线 (--- 或 *** 或 ___)
     if re.match(r'^[\s\-*_]{3,}\s*$', text.strip()):
-        # 如果在表格中，结束表格并返回列表形式
-        if ctx.in_table:
-            table_segments = _serialize_table(ctx)
-            ctx.in_table = False
-            ctx.table_rows.clear()
-            ctx.table_header_parsed = False
-            return table_segments
-
-        # 分割线作为样式边界，重置跨行强调状态
-        ctx.em_open_bold = False
-        ctx.em_open_italic = False
-        ctx.em_open_strike = False
-        ctx.em_pending_bold_close = False
+        flushed = _flush_table(ctx)
+        _reset_emphasis(ctx)
+        # 表格后紧跟分割线：保持既有行为（只输出表格，不追加分割线）
+        if flushed:
+            return flushed
         return [TextSegment(text="", horizontal_rule=True)]
 
     # 检查表格
@@ -116,91 +188,16 @@ def parse_markdown(text: str, ctx: LineContext = None) -> list[TextSegment]:
 
     # 如果之前在表格中，现在表格结束了
     if ctx.in_table:
-        table_segments = _serialize_table(ctx)
-        ctx.in_table = False
-        ctx.table_rows.clear()
-        ctx.table_header_parsed = False
+        table_segments = _flush_table(ctx)
         # 返回表格后继续解析当前行
-        segments = _parse_line(text, ctx)
+        segments = _parse_single_line(text, ctx)
         # 在表格和当前行之间插入换行
         if segments:
             return table_segments + [TextSegment(text="", horizontal_rule=False)] + segments
         return table_segments
 
-    # 检查标题 (# ## ### 等)
-    heading_match = re.match(r'^(#{1,6})\s+(.+)$', text)
-    if heading_match:
-        level = len(heading_match.group(1))
-        content = heading_match.group(2)
-        segments = _parse_inline_styles_with_autoclose(content, ctx)
-        for seg in segments:
-            seg.heading = level
-        return segments
-
-    # 检查引用 (>)
-    if text.startswith('>'):
-        quote_text = text[1:].lstrip()
-        segments = _parse_inline_styles_with_autoclose(quote_text, ctx)
-        for seg in segments:
-            seg.quote = True
-        return segments
-
-    # 检查无序列表 (* + -)
-    unordered_match = re.match(r'^(\s*)([*+-])\s+(.+)$', text)
-    if unordered_match:
-        indent = unordered_match.group(1)
-        content = unordered_match.group(3)
-        list_level = len(indent) // 2  # 每2个空格算一级缩进
-        segments = _parse_inline_styles_with_autoclose(content, ctx)
-        for seg in segments:
-            seg.list_item = True
-            seg.list_ordered = False
-            seg.list_level = list_level
-        return segments
-
-    # 检查有序列表 (1. 2. 3.)
-    ordered_match = re.match(r'^(\s*)(\d+)\.\s+(.+)$', text)
-    if ordered_match:
-        indent = ordered_match.group(1)
-        index = int(ordered_match.group(2))
-        content = ordered_match.group(3)
-        list_level = len(indent) // 2  # 每2个空格算一级缩进
-        segments = _parse_inline_styles_with_autoclose(content, ctx)
-        for seg in segments:
-            seg.list_item = True
-            seg.list_ordered = True
-            seg.list_level = list_level
-            seg.list_index = index
-        return segments
-
-    # 普通行内解析
-    return _parse_inline_styles_with_autoclose(text, ctx)
-
-
-def _parse_line(text: str, ctx: LineContext) -> list[TextSegment]:
-    """解析单行"""
-    if not text:
-        return []
-
-    # 检查标题
-    heading_match = re.match(r'^(#{1,6})\s+(.+)$', text)
-    if heading_match:
-        level = len(heading_match.group(1))
-        content = heading_match.group(2)
-        segments = _parse_inline_styles_with_autoclose(content, ctx)
-        for seg in segments:
-            seg.heading = level
-        return segments
-
-    # 检查引用
-    if text.startswith('>'):
-        quote_text = text[1:].lstrip()
-        segments = _parse_inline_styles_with_autoclose(quote_text, ctx)
-        for seg in segments:
-            seg.quote = True
-        return segments
-
-    return _parse_inline_styles_with_autoclose(text, ctx)
+    # 引用 / 标题 / 列表 / 普通行
+    return _parse_single_line(text, ctx)
 
 
 def _serialize_table(ctx: LineContext) -> list[TextSegment]:
@@ -462,6 +459,7 @@ def _merge_segments(segments: list[TextSegment]) -> list[TextSegment]:
                 not seg.no_wrap and not last.no_wrap and
                 last.heading == seg.heading and
                 last.quote == seg.quote and
+                last.quote_depth == seg.quote_depth and
                 last.code_block == seg.code_block and
                 last.horizontal_rule == seg.horizontal_rule and
                 last.bold == seg.bold and

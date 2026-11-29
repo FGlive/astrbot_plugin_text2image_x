@@ -139,6 +139,9 @@ class Text2ImagePlugin(Star):
             "emoji_mode",
             "emoji_font_name",
             "hide_table_first_column_label",
+            "output_format",
+            "output_quality",
+            "bold_font_name",
         )
         return tuple(cfg.get(k) for k in keys)
 

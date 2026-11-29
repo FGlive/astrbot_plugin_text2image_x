@@ -107,7 +107,8 @@ class CodeBlockRenderTest(unittest.TestCase):
 
         draw = _Draw()
         seg = TextSegment(text="匹A", code_block=True, no_wrap=True)
-        self.renderer._draw_code_line(draw, [(seg, 0)], 0, 0, 22, 30, (0, 0, 0))
+        palette = self.renderer._build_palette((255, 255, 255), (51, 51, 51), 2)
+        self.renderer._draw_mono_run(draw, [seg], 0, 30, 22, palette)
         fonts = [font for _, _, font in draw.calls]
         self.assertEqual(len({id(font) for font in fonts}), 2, "宽字符必须回退到中文字体")
         x_positions = [xy[0] for xy, _, _ in draw.calls]

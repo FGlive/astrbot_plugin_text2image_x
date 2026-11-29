@@ -143,8 +143,7 @@ def draw_table_cards(
     font_size: int,
     table_line_height: int,
     scale: int,
-    text_rgb: Tuple[int, int, int],
-    bg_rgb: Tuple[int, int, int],
+    palette: Dict[str, Any],
     hide_first_col_label: bool,
 ) -> int:
     """绘制卡片式表格，返回底部 y 坐标"""
@@ -171,9 +170,9 @@ def draw_table_cards(
     label_col_width = min(max_label_width + label_gap, int(inner_width * 0.45))
     value_col_width = max(1, inner_width - label_col_width - label_gap)
 
-    bar_color = (100, 149, 237)
-    card_bg = (245, 245, 245)
-    label_color = (90, 90, 90)
+    bar_color = palette["bar"]
+    card_bg = palette["card_bg"]
+    label_color = palette["label_text"]
 
     current_y = y
 
@@ -191,8 +190,10 @@ def draw_table_cards(
                 title_lines = renderer._wrap_text_segments_for_render(
                     title_segments, font, mono_font, inner_width
                 )
-                card_lines.append((title_lines, 0, 0))
-                title_height = len(title_lines) * table_line_height
+                card_lines.append((title_lines, [], len(title_lines)))
+                title_height = 0
+            # 隐藏首列标签时，首列内容已作为卡片标题绘制，字段从第 2 列开始
+            col_start = 1
 
         for col_idx in range(col_start, len(row.cells)):
             cell = row.cells[col_idx]
@@ -219,7 +220,7 @@ def draw_table_cards(
             card_lines = [([TextSegment(text="", bold=True)], [], 1)]
             line_count = 1
 
-        card_height = title_height + line_count * table_line_height + card_padding * 2
+        card_height = title_height + line_count * table_line_height + card_padding * 2  # title 已计入 line_count
 
         draw.rounded_rectangle(
             [x, current_y, x + content_width, current_y + card_height],
@@ -236,7 +237,7 @@ def draw_table_cards(
 
         for item in card_lines:
             label_lines, value_lines, count = item
-            is_title = (value_lines == 0)
+            is_title = not value_lines
 
             for row_line_idx in range(count):
                 label_line = label_lines[row_line_idx] if row_line_idx < len(label_lines) else []
@@ -252,7 +253,7 @@ def draw_table_cards(
                     mono_font,
                     font_size,
                     scale,
-                    text_rgb,
+                    palette,
                     override_color=None if is_title else label_color,
                 )
 
@@ -267,7 +268,7 @@ def draw_table_cards(
                         mono_font,
                         font_size,
                         scale,
-                        text_rgb,
+                        palette,
                     )
 
                 line_y += table_line_height

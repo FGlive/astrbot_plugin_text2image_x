@@ -33,7 +33,9 @@ _BREAK_AFTER = set(" \t-_/.,;:!?、，。；：！？·)|]}>")
 
 
 def _char_cells(ch: str) -> int:
-    """终端列宽：全角/宽字符占 2 列，其余占 1 列。"""
+    """终端列宽：制表符占 4 列，全角/宽字符占 2 列，其余占 1 列。"""
+    if ch == "\t":
+        return 4
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 
 
@@ -97,12 +99,19 @@ class TextRenderer:
         # 从配置获取字体文件名，默认使用 Source Han Serif
         configured_font = self._get_config("font_name", "Source_Han_Serif_SC_Light_Light.otf")
         default_font = "Source_Han_Serif_SC_Light_Light.otf"
-        
-        # 按优先级尝试加载字体
-        for font_name in [configured_font, default_font]:
-            if not font_name:
-                continue
-                
+
+        # 粗体优先使用配置的粗体字体文件（不存在时继续用常规字体 + 描边模拟）
+        candidates: List[str] = []
+        if bold:
+            bold_font = str(self._get_config("bold_font_name", "") or "")
+            if bold_font:
+                candidates.append(bold_font)
+        if configured_font:
+            candidates.append(configured_font)
+        if default_font:
+            candidates.append(default_font)
+
+        for font_name in candidates:
             font_path = self.font_dir / font_name
             if font_path.exists():
                 try:
@@ -111,9 +120,110 @@ class TextRenderer:
                     return font
                 except Exception:
                     continue
-        
+
         # 所有尝试都失败，回退到系统默认字体
         return ImageFont.load_default()
+
+    def _has_real_bold(self) -> bool:
+        """配置了可用的粗体字体文件时返回 True（此时不再用描边模拟）。"""
+        bold_font = str(self._get_config("bold_font_name", "") or "")
+        if not bold_font:
+            return False
+        return (self.font_dir / bold_font).exists()
+
+    def _heading_size(self, real_font_size: int, level: int) -> int:
+        """标题字号：h1..h6 均不小于正文字号。"""
+        scales = (1.55, 1.38, 1.26, 1.14, 1.07, 1.00)
+        index = min(max(int(level), 1), 6) - 1
+        return max(real_font_size, int(real_font_size * scales[index]))
+
+    def _font_ascent(self, font: ImageFont.FreeTypeFont) -> int:
+        """字体 ascent（用于行基线对齐）。"""
+        try:
+            ascent, _descent = font.getmetrics()
+            return int(ascent)
+        except Exception:
+            return int(getattr(font, "size", 0) or 0)
+
+    def _blend(self, color_a: Tuple[int, int, int], color_b: Tuple[int, int, int],
+               ratio: float) -> Tuple[int, int, int]:
+        """线性混合两个颜色，ratio=0 取 a，1 取 b。"""
+        ratio = max(0.0, min(1.0, float(ratio)))
+        return tuple(int(round(a + (b - a) * ratio)) for a, b in zip(color_a, color_b))  # type: ignore[return-value]
+
+    def _luma(self, rgb: Tuple[int, int, int]) -> float:
+        """相对亮度（0 黑 → 1 白），用于判断亮/暗主题。"""
+        channels = []
+        for value in rgb:
+            c = value / 255.0
+            channels.append(c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+    def _build_palette(self, bg_rgb: Tuple[int, int, int], text_rgb: Tuple[int, int, int],
+                       scale: int) -> Dict[str, Any]:
+        """从背景/文字色派生全部装饰色，保证亮色与暗色主题都可读。"""
+        is_dark = self._luma(bg_rgb) < 0.5
+        surface = self._blend(bg_rgb, text_rgb, 0.16 if is_dark else 0.06)
+        surface_soft = self._blend(bg_rgb, text_rgb, 0.28 if is_dark else 0.12)
+        return {
+            "is_dark": is_dark,
+            "bg": bg_rgb,
+            "text": text_rgb,
+            "code_bg": surface,
+            "inline_code_bg": surface_soft,
+            "card_bg": surface,
+            "code_text": text_rgb,
+            "quote_text": self._blend(text_rgb, bg_rgb, 0.20),
+            "label_text": self._blend(text_rgb, bg_rgb, 0.28),
+            "hr": self._blend(text_rgb, bg_rgb, 0.72),
+            "strike": self._blend(text_rgb, bg_rgb, 0.45),
+            "link": (120, 168, 255) if is_dark else (0, 0, 238),
+            "bar": (122, 166, 255) if is_dark else (100, 149, 237),
+            "bullet": text_rgb,
+        }
+
+    def _code_cell(self, size: int) -> int:
+        """等宽列宽（像素）。"""
+        return self._code_mono(size)[1]
+
+    def _draw_mono_run(self, draw: ImageDraw.ImageDraw, segments: List[TextSegment],
+                       x: int, baseline: int, size: int,
+                       palette: Dict[str, Any]) -> int:
+        """按等宽列网格绘制一段代码文本：宽字符占 2 列并用中文字体，tab 占 4 列。"""
+        mono, cell = self._code_mono(size)
+        cjk_size = max(size, cell * 2)
+        cjk_font = self._load_font(cjk_size)
+        mono_top = baseline - self._font_ascent(mono)
+        cjk_top = baseline - self._font_ascent(cjk_font)
+        color = palette["code_text"]
+
+        col = 0
+        run = ""
+        run_start = 0
+
+        def flush_run() -> None:
+            nonlocal run
+            if run:
+                draw.text((x + run_start * cell, mono_top), run, font=mono, fill=color)
+                run = ""
+
+        for seg in segments:
+            for ch in seg.text:
+                if ch == "\t":
+                    flush_run()
+                    col += 4
+                    continue
+                if _char_cells(ch) == 2:
+                    flush_run()
+                    draw.text((x + col * cell, cjk_top), ch, font=cjk_font, fill=color)
+                    col += 2
+                else:
+                    if not run:
+                        run_start = col
+                    run += ch
+                    col += 1
+        flush_run()
+        return col * cell
 
     def _load_mono_font(self, size: int) -> Optional[ImageFont.FreeTypeFont]:
         """加载等宽字体
@@ -328,6 +438,11 @@ class TextRenderer:
                     segments.extend(code_parts)
                     continue
 
+                if seg.code and not seg.code_block:
+                    # 行内代码整体保留为一个片段（emoji 拆分会产生逐字片段，破坏不拆行约束）
+                    segments.append(seg)
+                    continue
+
                 if seg.text:
                     emoji_subs = self.emoji_handler.split_text(seg.text)
                     for es in emoji_subs:
@@ -347,12 +462,17 @@ class TextRenderer:
                         es.list_level = seg.list_level
                         es.list_index = seg.list_index
                         es.list_continuation = seg.list_continuation
+                        # 链接/图片信息必须随 emoji 拆分一起传递，否则链接会丢失蓝色与下划线
+                        es.url = seg.url
+                        es.is_image = seg.is_image
+                        es.quote_depth = seg.quote_depth
 
                         segments.append(es)
                 elif not seg.is_emoji:
                     segments.append(seg)
 
             # 计算宽度并分词
+            line_emoji_size = self._line_emoji_size(segments, real_font_size, emoji_size)
             line_segments = []
             current_x = 0
             list_is_item = any(seg.list_item for seg in segments)
@@ -388,7 +508,7 @@ class TextRenderer:
                 # 标题片段进入字符级换行处理
                 if seg.is_emoji:
                     # 添加 2px 安全余量
-                    if current_x + emoji_size > effective_width - 2 and current_x > 0:
+                    if current_x + line_emoji_size > effective_width - 2 and current_x > 0:
                         if list_is_item:
                             if list_continuation_active:
                                 for prev_seg, _ in line_segments:
@@ -397,8 +517,8 @@ class TextRenderer:
                         render_items.append(_mk_item(line_segments))
                         line_segments = []
                         current_x = 0
-                    line_segments.append((seg, emoji_size))
-                    current_x += emoji_size
+                    line_segments.append((seg, line_emoji_size))
+                    current_x += line_emoji_size
                 elif seg.no_wrap:
                     seg_width = sum(self._get_char_render_width(font, c, seg.bold) for c in seg.text)
                     if current_x + seg_width > effective_width - 2 and current_x > 0:
@@ -412,21 +532,43 @@ class TextRenderer:
                         current_x = 0
                     line_segments.append((seg, seg_width))
                     current_x += seg_width
+                elif seg.code and not seg.code_block:
+                    # 行内代码整体不拆行：放不下时整段换行，避免把代码从中间劈开
+                    code_cell = self._code_cell(real_font_size)
+                    seg_width = sum(_char_cells(c) for c in seg.text) * code_cell
+                    if seg_width <= effective_width - 2:
+                        if current_x + seg_width > effective_width - 2 and current_x > 0:
+                            if list_is_item:
+                                if list_continuation_active:
+                                    for prev_seg, _ in line_segments:
+                                        prev_seg.list_continuation = True
+                                list_continuation_active = True
+                            render_items.append(_mk_item(line_segments))
+                            line_segments = []
+                            current_x = 0
+                        line_segments.append((seg, seg_width))
+                        current_x += seg_width
+                        continue
+                    # 单段代码比整行还宽：退回逐字换行
                 else:
                     # 确定用于计算宽度的字体
                     calc_font = font
+                    is_bold = seg.bold or bool(seg.heading)
                     if seg.heading:
-                        heading_size = int(real_font_size * (1.8 - seg.heading * 0.15))
-                        calc_font = self._load_font(heading_size)
+                        calc_font = self._load_font(self._heading_size(real_font_size, seg.heading))
                     elif seg.code or seg.code_block:
                         code_font = self._load_mono_font(real_font_size)
                         if code_font:
                             calc_font = code_font
+                    cell = self._code_cell(real_font_size) if (seg.code and not seg.code_block) else 0
 
                     chars = list(seg.text)
                     for i, char in enumerate(chars):
-                        # 使用实际渲染宽度计算，避免字符右侧被裁切
-                        char_width = self._get_char_render_width(calc_font, char, seg.bold)
+                        # 行内代码按等宽列宽计算，与绘制阶段保持一致
+                        if cell:
+                            char_width = _char_cells(char) * cell
+                        else:
+                            char_width = self._get_char_render_width(calc_font, char, is_bold)
                         # 添加 2px 安全余量，避免极端字符切边
                         need_wrap = current_x + char_width > effective_width - 2 and current_x > 0
                         if need_wrap and char in NO_LINE_START:
@@ -434,7 +576,8 @@ class TextRenderer:
 
                         if not need_wrap and i == len(chars) - 2 and line_segments:
                             next_char = chars[i + 1]
-                            next_width = self._get_char_render_width(calc_font, next_char, seg.bold)
+                            next_width = (next_char and _char_cells(next_char) * cell) if cell else \
+                                self._get_char_render_width(calc_font, next_char, is_bold)
                             if current_x + char_width + next_width > effective_width - 2:
                                 render_items.append(_mk_item(line_segments))
                                 line_segments = []
@@ -444,7 +587,7 @@ class TextRenderer:
                         if need_wrap:
                             # 优先在词边界断行，避免把标识符/URL/行内代码从中间劈开
                             split_index, split_width = self._last_word_break(
-                                line_segments, effective_width * 0.4)
+                                line_segments, effective_width * 0.25)
                             if split_index:
                                 head = line_segments[:split_index]
                                 tail = line_segments[split_index:]
@@ -476,6 +619,7 @@ class TextRenderer:
                                                            strike=seg.strike,
                                                            heading=seg.heading,
                                                            quote=seg.quote,
+                                                           quote_depth=seg.quote_depth,
                                                            list_item=seg.list_item,
                                                            list_ordered=seg.list_ordered,
                                                            list_level=seg.list_level,
@@ -501,7 +645,8 @@ class TextRenderer:
             ctx.table_header_parsed = False
 
         # 代码块整体自适应：按最宽行决定字号，保证 ASCII 图不被逐字折断
-        self._plan_code_blocks(render_items, text_area_width, real_font_size)
+        code_padding = 6 * scale
+        self._plan_code_blocks(render_items, max(64, text_area_width - 2 * code_padding), real_font_size)
 
         # 计算画布高度
         total_height = 0
@@ -524,7 +669,7 @@ class TextRenderer:
                 has_emoji = any(seg.is_emoji for seg, _ in segments)
                 for seg, _ in segments:
                     if seg.heading:
-                        heading_size = int(real_font_size * (1.8 - seg.heading * 0.15))
+                        heading_size = self._heading_size(real_font_size, seg.heading)
                         heading_font = self._load_font(heading_size)
                         h_height = self._get_font_height(heading_font, heading_size)
                         max_font_height = max(max_font_height, h_height)
@@ -550,6 +695,7 @@ class TextRenderer:
         text_rgb = self._hex_to_rgb(text_color, "#333333")
         canvas = Image.new("RGBA", (real_width, canvas_height), (*bg_rgb, 255))
         draw = ImageDraw.Draw(canvas)
+        palette = self._build_palette(bg_rgb, text_rgb, scale)
 
         # 代码块背景：整块一次性绘制，避免逐行圆角矩形把代码切成多个盒子
         run_top = None
@@ -559,11 +705,11 @@ class TextRenderer:
                 if run_top is None:
                     run_top = cursor_y
             elif run_top is not None:
-                self._draw_code_block_bg(draw, run_top, cursor_y, content_left, content_right, scale)
+                self._draw_code_block_bg(draw, run_top, cursor_y, content_left, content_right, scale, palette)
                 run_top = None
             cursor_y += item["line_h"]
         if run_top is not None:
-            self._draw_code_block_bg(draw, run_top, cursor_y, content_left, content_right, scale)
+            self._draw_code_block_bg(draw, run_top, cursor_y, content_left, content_right, scale, palette)
 
         # 绘制
         y = real_padding_y
@@ -582,7 +728,7 @@ class TextRenderer:
             if item["is_table"]:
                 y = self._draw_table(draw, item["table_data"], content_left, y, text_area_width,
                                     font, real_font_size, table_line_height,
-                                    scale, text_rgb, bg_rgb)
+                                    scale, palette)
                 continue
 
             if item["is_empty"]:
@@ -591,8 +737,13 @@ class TextRenderer:
 
             if item["code_size"]:
                 # 代码块：等宽列布局，禁止行内换行，缺字回退到中文字体
-                self._draw_code_line(draw, segments, content_left, y, item["code_size"],
-                                     current_line_height, text_rgb)
+                code_size = item["code_size"]
+                code_cjk_size = max(code_size, self._code_cell(code_size) * 2)
+                code_metrics_font = self._load_font(code_cjk_size)
+                code_baseline = (y + (current_line_height - self._get_font_height(code_metrics_font, code_cjk_size)) // 2
+                                 + self._font_ascent(code_metrics_font))
+                self._draw_mono_run(draw, [seg for seg, _ in segments],
+                                    content_left + code_padding, code_baseline, code_size, palette)
                 y += current_line_height
                 continue
 
@@ -606,119 +757,100 @@ class TextRenderer:
                 scale=scale,
                 min_content_width=max(20, emoji_size),
             )
-            is_quote_line = line_layout["quote_offset"] > 0
             is_list_line = bool(line_layout["list_bullet_text"])
 
-            # 引用左边框
+            # 引用左边框（支持多级嵌套）
             quote_bar_width = line_layout["quote_bar_width"]
-            if is_quote_line:
-                bar_x = content_left
-                bar_y = y
-                bar_h = current_line_height
-                draw.rectangle([bar_x, bar_y, bar_x + quote_bar_width, bar_y + bar_h],
-                             fill=(100, 149, 237))
+            quote_gap = 4 * scale
+            for depth_index in range(line_layout["quote_depth"]):
+                bar_x = content_left + depth_index * (quote_bar_width + quote_gap)
+                draw.rectangle([bar_x, y, bar_x + quote_bar_width, y + current_line_height],
+                               fill=palette["bar"])
 
             x = content_left + line_layout["quote_offset"]
 
+            # 行基线：以本行最大字号为准，正文/行内代码/标题/emoji 统一按基线对齐
+            base_size = real_font_size
+            for seg, _w in segments:
+                if seg.heading:
+                    base_size = max(base_size, self._heading_size(real_font_size, seg.heading))
+            base_font = self._load_font(base_size)
+            baseline = (y + (current_line_height - self._get_font_height(base_font, base_size)) // 2
+                        + self._font_ascent(base_font))
+            line_emoji_size = self._line_emoji_size(segments, real_font_size, emoji_size)
+
             if is_list_line:
                 x += line_layout["list_indent"]
-                bullet_text = line_layout["list_bullet_text"]
-                bullet_width = line_layout["list_bullet_width"]
-
                 if not is_list_continuation:
-                    bullet_y = y + (current_line_height - font_height) // 2
-                    draw.text((x, bullet_y), bullet_text, font=font, fill=text_rgb)
-                x += bullet_width
+                    draw.text((x, baseline - self._font_ascent(font)),
+                              line_layout["list_bullet_text"], font=font, fill=palette["bullet"])
+                x += line_layout["list_bullet_width"]
 
-            for idx, (seg, w) in enumerate(segments):
+            idx = 0
+            while idx < len(segments):
+                seg, w = segments[idx]
+
                 if seg.is_emoji:
-                    emoji_img = self.emoji_handler.render_emoji(seg.text, emoji_size, fallback_font=emoji_font)
+                    emoji_img = self.emoji_handler.render_emoji(seg.text, line_emoji_size, fallback_font=emoji_font)
                     if emoji_img:
-                        emoji_y = y + (current_line_height - emoji_size) // 2
+                        emoji_y = baseline - line_emoji_size + int(line_emoji_size * 0.1)
                         canvas.paste(emoji_img, (x, emoji_y), emoji_img)
-                        x += w
                     else:
-                        # Emoji 渲染失败时回退为文本绘制，确保至少显示字符且位置正确
-                        emoji_fallback_width = int(font.getlength(seg.text))
-                        text_y = y + (current_line_height - font_height) // 2
-                        draw.text((x, text_y), seg.text, font=font, fill=text_rgb)
-                        x += emoji_fallback_width
+                        draw.text((x, baseline - self._font_ascent(font)), seg.text,
+                                  font=font, fill=text_rgb)
+                    x += w
+                    idx += 1
                     continue
 
-                draw_font = font
-                draw_color = text_rgb
-                current_font_size = real_font_size
-
-                if seg.heading:
-                    current_font_size = int(real_font_size * (1.8 - seg.heading * 0.15))
-                    draw_font = self._load_font(current_font_size, bold=True)
-                    current_font_height = self._get_font_height(draw_font, current_font_size)
-                elif seg.code or seg.code_block:
-                    code_font = self._load_mono_font(real_font_size)
-                    if code_font:
-                        draw_font = code_font
-                        current_font_height = self._get_font_height(draw_font, real_font_size)
-                    else:
-                        current_font_height = font_height
-                else:
-                    current_font_height = font_height
-
-                # 使用当前行的行高进行垂直居中
-                text_y = y + (current_line_height - current_font_height) // 2
-
                 if seg.code and not seg.code_block:
-                    prev_is_code = idx > 0 and segments[idx - 1][0].code and not segments[idx - 1][0].code_block
-                    if not prev_is_code:
-                        run_width = w
-                        next_idx = idx + 1
-                        while next_idx < len(segments):
-                            next_seg, next_w = segments[next_idx]
-                            if not next_seg.code or next_seg.code_block:
-                                break
-                            run_width += next_w
-                            next_idx += 1
+                    # 行内代码：合并连续片段，按等宽列网格绘制并加底色
+                    run_segments = []
+                    run_width = 0
+                    while idx < len(segments) and segments[idx][0].code and not segments[idx][0].code_block:
+                        run_segments.append(segments[idx][0])
+                        run_width += segments[idx][1]
+                        idx += 1
+                    pad = max(1, int(2 * scale))
+                    mono_chip, _chip_cell = self._code_mono(real_font_size)
+                    draw.rounded_rectangle(
+                        [x - pad, baseline - self._font_ascent(mono_chip) - 2 * scale,
+                         x + run_width + pad, baseline + int(real_font_size * 0.16)],
+                        radius=2 * scale, fill=palette["inline_code_bg"])
+                    self._draw_mono_run(draw, run_segments, x, baseline, real_font_size, palette)
+                    x += run_width
+                    continue
 
-                        pad = max(1, int(2 * scale))
-                        bg_x = x - pad
-                        bg_y = text_y - 2 * scale
-                        bg_w = run_width + pad * 2
-                        bg_h = current_font_height + 4 * scale
-                        draw.rounded_rectangle([bg_x, bg_y, bg_x + bg_w, bg_y + bg_h],
-                                             radius=2 * scale, fill=(235, 235, 235))
-                    draw_color = (60, 60, 60)
+                size = self._heading_size(real_font_size, seg.heading) if seg.heading else real_font_size
+                is_bold = seg.bold or bool(seg.heading)
+                draw_font = self._load_font(size, bold=is_bold)
+                text_y = baseline - self._font_ascent(draw_font)
 
-                if seg.strike:
-                    draw_color = (160, 160, 160)
-
-                if seg.italic and not seg.code and not seg.code_block:
-                    draw_color = (max(draw_color[0] - 20, 0),
-                                 max(draw_color[1] - 20, 0),
-                                 max(draw_color[2] - 20, 0))
-
+                draw_color = text_rgb
                 if seg.quote:
-                    draw_color = (80, 80, 80)
+                    draw_color = palette["quote_text"]
+                if seg.strike:
+                    draw_color = palette["strike"]
+                if seg.italic and not seg.code and not seg.code_block:
+                    draw_color = self._blend(draw_color, bg_rgb, 0.25)
+                if seg.url:
+                    draw_color = palette["link"]
+
+                stroke = max(1, scale // 2) if (is_bold and not self._has_real_bold()) else 0
+                draw.text((x, text_y), seg.text, font=draw_font, fill=draw_color,
+                          stroke_width=stroke, stroke_fill=draw_color)
 
                 if seg.url:
-                    draw_color = (0, 0, 238)
-
-                draw.text((x, text_y), seg.text, font=draw_font, fill=draw_color)
-
-                if seg.url:
-                    underline_y = text_y + current_font_height + max(1, scale)
+                    underline_y = baseline + max(1, int(size * 0.10))
                     draw.line([(x, underline_y), (x + w, underline_y)],
-                             fill=(0, 0, 238), width=max(1, scale))
+                              fill=palette["link"], width=max(1, scale))
 
                 if seg.strike:
-                    strike_y = text_y + current_font_height // 2 - 1
+                    strike_y = baseline - int(size * 0.30)
                     draw.line([(x, strike_y), (x + w, strike_y)],
-                             fill=draw_color, width=max(1, scale))
-
-                if seg.bold and not seg.code and not seg.code_block:
-                    for offset_x, offset_y in [(1, 0), (0, 1), (1, 1), (-1, 0), (0, -1)]:
-                        draw.text((x + offset_x, text_y + offset_y), seg.text,
-                                 font=draw_font, fill=draw_color)
+                              fill=palette["strike"], width=max(1, scale))
 
                 x += w
+                idx += 1
 
             y += current_line_height
 
@@ -750,18 +882,24 @@ class TextRenderer:
             if sum(_char_cells(ch) for ch in text) <= fit_cells:
                 result.append(item)
                 continue
-            chunk = ""
-            cells = 0
-            for ch in text:
-                width = _char_cells(ch)
-                if cells + width > fit_cells and chunk:
-                    result.append(_mk_item([(TextSegment(text=chunk, code_block=True, no_wrap=True), 0)]))
-                    chunk = ""
-                    cells = 0
-                chunk += ch
-                cells += width
-            if chunk:
-                result.append(_mk_item([(TextSegment(text=chunk, code_block=True, no_wrap=True), 0)]))
+            # 优先在空格/制表符处切分，避免把单词或标识符从中间劈开
+            pos = 0
+            length = len(text)
+            while pos < length:
+                cells = 0
+                end = pos
+                last_space = -1
+                while end < length and cells + _char_cells(text[end]) <= fit_cells:
+                    cells += _char_cells(text[end])
+                    if text[end] in (" ", "\t"):
+                        last_space = end
+                    end += 1
+                if end < length and last_space >= pos:
+                    end = last_space + 1
+                if end <= pos:
+                    end = min(length, pos + 1)
+                result.append(_mk_item([(TextSegment(text=text[pos:end], code_block=True, no_wrap=True), 0)]))
+                pos = end
         return result
 
     def _plan_code_blocks(self, items: List[Dict[str, Any]], text_area_width: int,
@@ -792,8 +930,14 @@ class TextRenderer:
             needed = int(text_area_width / (max_cells * ratio))
             size = max(min_size, min(real_font_size, needed))
 
-            _, cell = self._code_mono(size)
-            fit_cells = max(8, int((text_area_width - 2) / max(1, cell)))
+            # 列宽取整会带来 1~2% 误差，逐档下调字号直到最宽行真的放得下
+            def _fit_cells(px: int) -> int:
+                return max(8, int((text_area_width - 2) / max(1, self._code_cell(px))))
+
+            while size > min_size and max_cells > _fit_cells(size):
+                size -= 1
+
+            fit_cells = _fit_cells(size)
             block = self._split_code_items(block, fit_cells)
             for item in block:
                 item["code_size"] = size
@@ -823,10 +967,11 @@ class TextRenderer:
         return best_index, int(best_width)
 
     def _draw_code_block_bg(self, draw: ImageDraw.ImageDraw, top: int, bottom: int,
-                            left: int, right: int, scale: int) -> None:
+                            left: int, right: int, scale: int,
+                            palette: Dict[str, Any]) -> None:
         """绘制整块代码背景（圆角矩形，圆角只在块的首尾）。"""
         draw.rounded_rectangle([left, top - 2 * scale, right, bottom + 2 * scale],
-                               radius=6 * scale, fill=(245, 245, 245))
+                               radius=6 * scale, fill=palette["code_bg"])
 
     def _draw_code_line(self, draw: ImageDraw.ImageDraw, segments: List[Tuple[TextSegment, int]],
                         x: int, y: int, size: int, line_height: int,
@@ -870,6 +1015,16 @@ class TextRenderer:
         except Exception:
             return fallback
 
+    def _line_emoji_size(self, segments: List[Tuple[TextSegment, int]],
+                         real_font_size: int, emoji_size: int) -> int:
+        """行内 emoji 尺寸：随本行最大标题字号放大，普通行沿用默认值。"""
+        heading_size = 0
+        for item in segments:
+            seg = item[0] if isinstance(item, (tuple, list)) else item
+            if getattr(seg, "heading", 0):
+                heading_size = max(heading_size, self._heading_size(real_font_size, seg.heading))
+        return int(heading_size * 1.1) if heading_size else emoji_size
+
     def _build_line_layout(self,
                            segments: List[TextSegment],
                            text_area_width: int,
@@ -878,7 +1033,8 @@ class TextRenderer:
                            min_content_width: int) -> Dict[str, Any]:
         """统一计算行布局参数，确保换行与绘制阶段口径一致。"""
         quote_bar_width = 3 * scale
-        quote_offset = quote_bar_width + 4 * scale if any(seg.quote for seg in segments) else 0
+        quote_depth = max((int(getattr(seg, "quote_depth", 0) or 0) for seg in segments), default=0)
+        quote_offset = quote_depth * (quote_bar_width + 4 * scale) if quote_depth else 0
 
         list_ordered = False
         list_level = 0
@@ -891,8 +1047,14 @@ class TextRenderer:
                 list_ordered = seg.list_ordered
                 list_level = max(0, seg.list_level)
                 list_index = max(0, seg.list_index)
-                list_bullet_text = f"{list_index}." if list_ordered else "•"
-                list_bullet_width = sum(self._get_char_render_width(font, c) for c in list_bullet_text) + int(font.getlength(" "))
+                if list_ordered:
+                    list_bullet_text = f"{list_index:>2}."
+                else:
+                    bullet_glyphs = ("•", "◦", "▪")
+                    list_bullet_text = bullet_glyphs[min(list_level, len(bullet_glyphs) - 1)]
+                # 序号统一按两位数字定宽，保证 1. / 10. 之后的正文起始列一致
+                measure_text = "99." if list_ordered else list_bullet_text
+                list_bullet_width = sum(self._get_char_render_width(font, c) for c in measure_text) + int(font.getlength(" "))
                 break
 
         list_indent_per_level = 20 * scale
@@ -906,6 +1068,7 @@ class TextRenderer:
 
         return {
             "quote_bar_width": quote_bar_width,
+            "quote_depth": quote_depth,
             "quote_offset": quote_offset,
             "list_ordered": list_ordered,
             "list_level": list_level,
@@ -994,9 +1157,13 @@ class TextRenderer:
                 continue
 
             calc_font = mono_font or font if seg.code else font
+            code_cell = self._code_cell(getattr(font, "size", None) or 0) if seg.code else 0
 
             for char in text:
-                char_width = self._get_char_render_width(calc_font, char, seg.bold)
+                if code_cell:
+                    char_width = _char_cells(char) * code_cell
+                else:
+                    char_width = self._get_char_render_width(calc_font, char, seg.bold)
                 need_wrap = current and (current_width + char_width > max_width - 2)
                 if need_wrap and char in NO_LINE_START:
                     need_wrap = False
@@ -1004,7 +1171,7 @@ class TextRenderer:
                 if need_wrap:
                     # 优先在词边界断行，避免把标识符/URL 从中间劈开
                     if (last_break > 0 and last_break < len(current)
-                            and last_break_width >= max_width * 0.4):
+                            and last_break_width >= max_width * 0.25):
                         lines.append(current[:last_break])
                         current = current[last_break:]
                         current_width -= last_break_width
@@ -1050,95 +1217,66 @@ class TextRenderer:
         mono_font: Optional[ImageFont.FreeTypeFont],
         font_size: int,
         scale: int,
-        text_rgb: Tuple[int, int, int],
+        palette: Dict[str, Any],
         override_color: Optional[Tuple[int, int, int]] = None,
     ) -> int:
-        """绘制已排版好的单行片段，处理粗体/斜体/删除线/链接/代码背景"""
+        """绘制已排版好的单行片段（表格单元格）：基线对齐 + 行内代码等宽列 + 主题配色。"""
         if not line:
             return x
 
-        idx = 0
-        ops: List[Tuple[str, int, ImageFont.FreeTypeFont, Tuple[int, int, int], bool, bool, TextSegment]] = []
-        backgrounds: List[Tuple[int, int, int, int]] = []
-
+        baseline = (y + (line_height - self._get_font_height(font, font_size)) // 2
+                    + self._font_ascent(font))
         draw_x = x
+        idx = 0
+
         while idx < len(line):
             seg, w = line[idx]
-            draw_font = font
-            draw_color = override_color or text_rgb
-            current_font_height = self._get_font_height(font, font_size)
 
-            if seg.code and mono_font:
-                draw_font = mono_font
-                current_font_height = self._get_font_height(draw_font, font_size)
-
-            if override_color is None:
-                if seg.code:
-                    draw_color = (60, 60, 60)
-                if seg.italic and not seg.code and not seg.code_block:
-                    draw_color = (max(draw_color[0] - 20, 0),
-                                  max(draw_color[1] - 20, 0),
-                                  max(draw_color[2] - 20, 0))
-                if seg.strike:
-                    draw_color = (160, 160, 160)
-                if seg.url:
-                    draw_color = (0, 0, 238)
-
-            seg_y = y + (line_height - current_font_height) // 2
-
-            if seg.code:
-                run_text = seg.text
-                run_width = w
-                next_idx = idx + 1
-                while (next_idx < len(line) and
-                       line[next_idx][0].code and not line[next_idx][0].code_block):
-                    next_seg, next_w = line[next_idx]
-                    run_text += next_seg.text
-                    run_width += next_w
-                    next_idx += 1
-
+            if seg.code and not seg.code_block:
+                run_segments = []
+                run_width = 0
+                while idx < len(line) and line[idx][0].code and not line[idx][0].code_block:
+                    run_segments.append(line[idx][0])
+                    run_width += line[idx][1]
+                    idx += 1
                 pad = max(1, int(2 * scale))
-                bg_x = draw_x - pad
-                bg_y = seg_y - 2 * scale
-                bg_w = run_width + pad * 2
-                bg_h = current_font_height + 4 * scale
-                backgrounds.append((bg_x, bg_y, bg_w, bg_h))
-
-                ops.append((run_text, draw_x, draw_font, draw_color, False, False, TextSegment(text="", url=seg.url)))
+                mono_chip, _chip_cell = self._code_mono(font_size)
+                draw.rounded_rectangle(
+                    [draw_x - pad, baseline - self._font_ascent(mono_chip) - 2 * scale,
+                     draw_x + run_width + pad, baseline + int(font_size * 0.16)],
+                    radius=2 * scale, fill=palette["inline_code_bg"])
+                self._draw_mono_run(draw, run_segments, draw_x, baseline, font_size, palette)
                 draw_x += run_width
-                idx = next_idx
                 continue
 
-            ops.append((seg.text, draw_x, draw_font, draw_color, seg.bold, seg.strike, seg))
-            draw_x += w
-            idx += 1
+            draw_color = override_color or palette["text"]
+            if override_color is None:
+                if seg.quote:
+                    draw_color = palette["quote_text"]
+                if seg.strike:
+                    draw_color = palette["strike"]
+                if seg.italic and not seg.code:
+                    draw_color = self._blend(draw_color, palette["bg"], 0.25)
+                if seg.url:
+                    draw_color = palette["link"]
 
-        for bg_x, bg_y, bg_w, bg_h in backgrounds:
-            draw.rounded_rectangle([bg_x, bg_y, bg_x + bg_w, bg_y + bg_h],
-                                   radius=2 * scale, fill=(235, 235, 235))
-
-        for text, op_x, op_font, color, is_bold, is_strike, seg in ops:
-            draw.text((op_x, y + (line_height - self._get_font_height(op_font, font_size)) // 2),
-                      text, font=op_font, fill=color)
-
-            if is_bold:
-                for offset_x, offset_y in [(1, 0), (0, 1), (1, 1), (-1, 0), (0, -1)]:
-                    draw.text((op_x + offset_x,
-                               y + (line_height - self._get_font_height(op_font, font_size)) // 2 + offset_y),
-                              text, font=op_font, fill=color)
-
-            if is_strike:
-                current_font_height = self._get_font_height(op_font, font_size)
-                strike_y = y + (line_height - current_font_height) // 2 + current_font_height // 2 - 1
-                draw.line([(op_x, strike_y), (op_x + int(draw.textlength(text, font=op_font)), strike_y)],
-                          fill=color, width=max(1, scale))
+            is_bold = bool(seg.bold)
+            stroke = max(1, scale // 2) if (is_bold and not self._has_real_bold()) else 0
+            draw_font = self._load_font(font_size, bold=is_bold)
+            draw.text((draw_x, baseline - self._font_ascent(draw_font)), seg.text,
+                      font=draw_font, fill=draw_color, stroke_width=stroke, stroke_fill=draw_color)
 
             if seg.url:
-                current_font_height = self._get_font_height(op_font, font_size)
-                underline_y = y + (line_height - current_font_height) // 2 + current_font_height + max(1, scale)
-                line_width = int(draw.textlength(text, font=op_font))
-                draw.line([(op_x, underline_y), (op_x + line_width, underline_y)],
-                          fill=(0, 0, 238), width=max(1, scale))
+                underline_y = baseline + max(1, int(font_size * 0.10))
+                draw.line([(draw_x, underline_y), (draw_x + w, underline_y)],
+                          fill=palette["link"], width=max(1, scale))
+            if seg.strike:
+                strike_y = baseline - int(font_size * 0.30)
+                draw.line([(draw_x, strike_y), (draw_x + w, strike_y)],
+                          fill=palette["strike"], width=max(1, scale))
+
+            draw_x += w
+            idx += 1
 
         return draw_x
 
@@ -1158,7 +1296,7 @@ class TextRenderer:
 
     def _draw_table(self, draw, table_data: List[TableRow], x, y, content_width,
                    font, font_size, line_height, scale,
-                   text_rgb, bg_rgb) -> int:
+                   palette: Dict[str, Any]) -> int:
         """绘制表格（卡片式布局）"""
         mono_font = self._load_mono_font(getattr(font, "size", None) or 0)
         return draw_table_cards(
@@ -1173,15 +1311,24 @@ class TextRenderer:
             font_size,
             line_height,
             scale,
-            text_rgb,
-            bg_rgb,
+            palette,
             bool(self._get_config("hide_table_first_column_label", False)),
         )
 
     def _save_image(self, canvas, bg_rgb) -> str:
-        """保存图片"""
-        tmp = tempfile.NamedTemporaryFile(prefix="text2img_", suffix=".jpg", delete=False)
+        """保存图片：格式可配置，默认 PNG 以获得更锐利的文字边缘。"""
+        fmt = str(self._get_config("output_format", "png") or "png").strip().lower()
+        if fmt not in ("png", "jpeg", "jpg", "webp"):
+            fmt = "png"
+        quality = max(1, min(100, int(self._get_config("output_quality", 95) or 95)))
+        suffix = ".png" if fmt == "png" else (".webp" if fmt == "webp" else ".jpg")
+        tmp = tempfile.NamedTemporaryFile(prefix="text2img_", suffix=suffix, delete=False)
         canvas_rgb = Image.new("RGB", canvas.size, bg_rgb)
         canvas_rgb.paste(canvas, mask=canvas.split()[3] if canvas.mode == 'RGBA' else None)
-        canvas_rgb.save(tmp.name, format="JPEG", quality=80)
+        if fmt == "png":
+            canvas_rgb.save(tmp.name, format="PNG", optimize=True)
+        elif fmt == "webp":
+            canvas_rgb.save(tmp.name, format="WEBP", quality=quality, method=6)
+        else:
+            canvas_rgb.save(tmp.name, format="JPEG", quality=quality, subsampling=0)
         return tmp.name

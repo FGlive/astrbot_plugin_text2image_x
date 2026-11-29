@@ -18,6 +18,7 @@ class TextSegment:
     # 行级样式
     heading: int = 0          # 标题级别: 0=无, 1-6
     quote: bool = False       # 引用
+    quote_depth: int = 0      # 引用嵌套深度（> 的个数）
     code_block: bool = False  # 代码块
     horizontal_rule: bool = False  # 分割线
     # 列表样式

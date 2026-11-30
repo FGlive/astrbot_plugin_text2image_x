@@ -22,6 +22,7 @@ PLUGIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(PLUGIN))
 
 import core.emoji as emoji_mod  # noqa: E402
+import zipfile  # noqa: E402
 import core.renderer as renderer_mod  # noqa: E402
 from core.emoji import EmojiHandler  # noqa: E402
 from core.renderer import TextRenderer  # noqa: E402
@@ -60,6 +61,9 @@ BUNDLED_FONT = PLUGIN / "ziti" / "NotoColorEmoji.ttf"
 class EmojiFallbackTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="t2i_emoji_test_"))
+        # 放一个哨兵文件，阻止本地资产包自动解压，保持这些用例聚焦 CDN/字体路径
+        (self.tmp / "cache" / emoji_mod.RAW_DIR_NAME).mkdir(parents=True, exist_ok=True)
+        (self.tmp / "cache" / emoji_mod.RAW_DIR_NAME / ".keep").write_bytes(b"")
         self.cfg = _cfg(emoji_cache_dir=str(self.tmp / "cache"))
         self.renderer = TextRenderer(self.cfg, PLUGIN / "ziti")
         self.handler = self.renderer.emoji_handler
@@ -224,5 +228,72 @@ class EmojiFallbackTest(unittest.TestCase):
         self.assertGreater(coloured, 0, "auto 模式应优先用本地彩色字体而不是占位块")
 
 
+class EmojiRawPackTest(unittest.TestCase):
+    """本地 72x72 资产包 + 下载校验（离线/假 200 回归）"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="t2i_emoji_pack_"))
+        self.cache = self.tmp / "cache"
+        self.ziti = self.tmp / "ziti"
+        self.ziti.mkdir(parents=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _make_zip(self, names):
+        zip_path = self.ziti / emoji_mod.RAW_PACK_NAME
+        with zipfile.ZipFile(zip_path, "w") as archive:
+            for name in names:
+                archive.writestr(name + ".png", _png_bytes())
+        return zip_path
+
+    def test_bundled_zip_extracted_and_used_offline(self):
+        self._make_zip(["1f600"])
+        handler = EmojiHandler(font_dir=self.ziti, cache_dir=self.cache, emoji_mode="auto")
+        with mock.patch.object(emoji_mod, "urlopen", side_effect=URLError("offline")):
+            img = handler.render_emoji("\U0001F600", 52)
+        self.assertIsNotNone(img, "有本地资产包时断网也应拿到 emoji")
+        self.assertEqual(img.size, (52, 52), "72x72 原图应缩放到目标尺寸")
+        self.assertTrue((self.cache / emoji_mod.RAW_DIR_NAME / "1f600.png").exists(),
+                        "首次使用应把 zip 解压到 raw/")
+        self.assertTrue((self.cache / "1F600_52.png").exists(), "命中后应写入尺寸缓存")
+
+    def test_raw_pack_reused_across_sizes(self):
+        self._make_zip(["1f600"])
+        handler = EmojiHandler(font_dir=self.ziti, cache_dir=self.cache, emoji_mode="auto")
+        with mock.patch.object(emoji_mod, "urlopen", side_effect=URLError("offline")):
+            small = handler.render_emoji("\U0001F600", 52)
+            large = handler.render_emoji("\U0001F600", 81)
+        self.assertEqual(small.size, (52, 52))
+        self.assertEqual(large.size, (81, 81))
+        self.assertEqual(len(list((self.cache / emoji_mod.RAW_DIR_NAME).glob("*.png"))), 1,
+                         "同一张原图不应因尺寸不同被重复下载/存放")
+
+    def test_fake_200_body_is_rejected(self):
+        """已下线的 twemoji.maxcdn.com 会对缺失文件返回 200 + 文本"""
+        handler = EmojiHandler(font_dir=self.ziti, cache_dir=self.cache, emoji_mode="cdn")
+        fake = b"Hello World!! (twemoji.maxcdn.com)\n"
+        with mock.patch.object(emoji_mod, "urlopen", return_value=_FakeResponse(fake)):
+            img = handler.render_emoji("\U0001F600", 52)
+        self.assertIsNone(img, "cdn 模式下假响应不应产出图片")
+        self.assertEqual([p.name for p in self.cache.glob("*_52.png")], [],
+                         "假 200 的响应体不能被写进缓存")
+
+    def test_asset_names_cover_fe0f_variants(self):
+        names = emoji_mod.emoji_asset_names("\u2764\ufe0F")
+        self.assertIn("2764", names)
+        self.assertIn("2764-fe0f", names)
+        run = emoji_mod.emoji_asset_names("\U0001F3C3\U0001F3FE\u200D\u2642\ufe0F")
+        self.assertIn("1f3c3-1f3fe-200d-2642", run, "canonical 命名（去 FE0F）优先")
+        self.assertIn("1f3c3-1f3fe-200d-2642-fe0f", run, "Twemoji 该序列的真实文件名带 FE0F")
+
+    def test_is_valid_image_bytes(self):
+        self.assertTrue(emoji_mod.is_valid_image_bytes(_png_bytes()))
+        self.assertFalse(emoji_mod.is_valid_image_bytes(b"Hello World!! (twemoji.maxcdn.com)"))
+        self.assertFalse(emoji_mod.is_valid_image_bytes(b""))
+
+    def test_dead_maxcdn_removed_from_sources(self):
+        self.assertFalse([b for b in EmojiHandler.CDN_BASES if "maxcdn" in b],
+                         "maxcdn 已下线，会返回假 200，必须从源列表移除")
 if __name__ == "__main__":
     unittest.main()

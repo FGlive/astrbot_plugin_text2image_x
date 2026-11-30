@@ -196,5 +196,29 @@ class CodeBlockRenderTest(unittest.TestCase):
         self.assertEqual(xs[0], 10)
         self.assertEqual(xs[1] - xs[0], cell)
 
+    def test_oversized_inline_code_is_not_dropped(self):
+        """比整行还宽的行内代码曾被整段丢弃（内容凭空消失）"""
+        bt = chr(96)
+        text = "运行 " + bt + "python tools/prefetch_emoji.py" + bt + " 可增量补齐"
+        drawn = []
+        original = renderer_mod.TextRenderer._draw_mono_run
+
+        def spy(inner_self, draw, segments, x, baseline, size, palette):
+            drawn.append("".join(seg.text for seg in segments))
+            return original(inner_self, draw, segments, x, baseline, size, palette)
+
+        with mock.patch.object(renderer_mod.TextRenderer, "_draw_mono_run", spy):
+            self._render(text)
+        self.assertEqual("".join(drawn), "python tools/prefetch_emoji.py",
+                         "超宽行内代码必须完整绘制，不能整段丢失")
+
+    def test_oversized_inline_code_keeps_chip_background(self):
+        bt = chr(96)
+        text = "运行 " + bt + "a" * 60 + bt + " 结束"
+        path = self._render(text)
+        with Image.open(path) as img:
+            height = img.size[1]
+        one_line = self._height("运行 结束")
+        self.assertGreater(height, one_line, "超宽行内代码应换行成多行，而不是被丢弃")
 if __name__ == "__main__":
     unittest.main()

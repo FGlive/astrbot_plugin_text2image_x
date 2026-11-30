@@ -27,6 +27,56 @@ except Exception:  # 兼容独立测试/未安装 AstrBot 的环境
         logger.setLevel(logging.INFO)
 
 
+# 内置离线资产包（放 ziti 目录）：首次使用时解压到 <cache>/raw/
+RAW_PACK_NAME = "twemoji-72x72.zip"
+RAW_DIR_NAME = "raw"
+# 资产包内 PNG 的原生尺寸（Twemoji 只提供 72x72，渲染时按需缩放）
+RAW_ASSET_SIZE = 72
+
+
+def is_valid_image_bytes(data: bytes) -> bool:
+    """校验下载内容确实是一张可解码的图片。
+
+    Twemoji 的部分历史 CDN（如已下线的 twemoji.maxcdn.com）对不存在的文件返回
+    HTTP 200 + 一段文本（"Hello World!! ..."），只看状态码会把假数据写进缓存。
+    """
+    if not data:
+        return False
+    try:
+        with Image.open(BytesIO(data)) as img:
+            img.verify()
+        return True
+    except Exception:
+        return False
+
+
+def emoji_asset_names(emoji_text: str) -> List[str]:
+    """生成 Twemoji 资产文件名（不含 .png），按命中概率排序。
+
+    规范化规则：先移除变体选择符 FE0F（保留 ZWJ），再尝试原始序列、完全清理序列，
+    以及单字符的 fe0f 变体——不同 Twemoji 版本的命名并不一致。
+    """
+    no_fe0f = [c for c in emoji_text if c != '\ufe0f']
+    stripped_all = [c for c in emoji_text if c not in ('\ufe0f', '\u200d')]
+
+    formats: List[str] = []
+
+    def _add(name: str) -> None:
+        if name and name not in formats:
+            formats.append(name)
+
+    _add('-'.join(f'{ord(c):x}' for c in no_fe0f))
+    _add('-'.join(f'{ord(c):x}' for c in emoji_text))
+    _add('-'.join(f'{ord(c):x}' for c in stripped_all))
+
+    if len(stripped_all) == 1:
+        base = f'{ord(stripped_all[0]):x}'
+        _add(base)
+        _add(f'{base}-fe0f')
+
+    return formats
+
+
 def _is_emoji_presentation(cluster: str) -> bool:
     """返回值决定一个 grapheme cluster 是否进入彩色 emoji 渲染路径。
 
@@ -53,11 +103,13 @@ class EmojiHandler:
 
     SEPARATOR_CHARS = '━─═—_-~·•'
 
-    # Twemoji CDN 源
+    # Twemoji CDN 源（按可用性排序）
+    # - jdecked/twemoji 是 twitter/twemoji 归档后的维护镜像（v15.1，覆盖 Emoji 15）
+    # - twemoji.maxcdn.com 已下线，对缺失文件返回 200 + "Hello World!!" 文本，必须移除
     CDN_BASES = [
-        "https://cdn.jsdelivr.net/gh/twitter/twemoji@latest/assets/72x72",
-        "https://twemoji.maxcdn.com/v/latest/72x72",
+        "https://cdn.jsdelivr.net/gh/jdecked/twemoji@v15.1.0/assets/72x72",
         "https://abs.twimg.com/emoji/v2/72x72",
+        "https://cdn.jsdelivr.net/gh/twitter/twemoji@v14.0.2/assets/72x72",
     ]
 
     def __init__(self, font_dir: Path = None, cache_dir: Path = None,
@@ -112,6 +164,11 @@ class EmojiHandler:
         # 占位图按尺寸缓存
         self._placeholders: Dict[int, Image.Image] = {}
 
+        # 本地 72x72 资产包：任意 emoji_size 都由它缩放而来，避免按尺寸重复下载
+        self._raw_dir = self._cache_dir / RAW_DIR_NAME
+        self._raw_pack_checked = False
+        self._font_dir = Path(font_dir) if font_dir is not None else None
+
     @property
     def use_fallback_font(self) -> bool:
         """当前模式是否允许使用本地彩色 emoji 字体兜底"""
@@ -160,6 +217,81 @@ class EmojiHandler:
             i = j
         return result
 
+    def _ensure_raw_pack(self) -> Optional[Path]:
+        """确保本地 72x72 资产包可用：优先已有 raw 目录，其次解压内置 zip。
+
+        zip 内的文件会被摊平到 raw 目录，这样按 <codepoints>.png 直接命中。
+        """
+        if self._raw_pack_checked:
+            return self._raw_dir if self._raw_dir.is_dir() else None
+        self._raw_pack_checked = True
+
+        try:
+            if self._raw_dir.is_dir() and any(self._raw_dir.iterdir()):
+                return self._raw_dir
+        except OSError:
+            pass
+
+        zip_candidates: List[Path] = []
+        if self._font_dir is not None:
+            zip_candidates.append(self._font_dir / RAW_PACK_NAME)
+        zip_candidates.append(self._cache_dir.parent / "ziti" / RAW_PACK_NAME)
+
+        for zip_path in zip_candidates:
+            if not zip_path.is_file():
+                continue
+            import zipfile
+            try:
+                self._raw_dir.mkdir(parents=True, exist_ok=True)
+                extracted = 0
+                with zipfile.ZipFile(zip_path) as zf:
+                    for info in zf.infolist():
+                        name = Path(info.filename).name
+                        if info.is_dir() or not name.lower().endswith(".png"):
+                            continue
+                        with zf.open(info) as src, open(self._raw_dir / name, "wb") as dst:
+                            dst.write(src.read())
+                        extracted += 1
+                logger.info(f"[Emoji] 解压内置 emoji 资产包: {zip_path.name} ({extracted} 个) -> {self._raw_dir}")
+                return self._raw_dir
+            except Exception as e:
+                logger.warning(f"[Emoji] 解压内置 emoji 资产包失败: {zip_path} - {e}")
+
+        logger.debug("[Emoji] 未找到本地 emoji 资产包，回退到 CDN")
+        return None
+
+    def _load_from_raw(self, emoji_text: str, size: int) -> Optional[Image.Image]:
+        """从本地资产包取 72x72 原图并缩放到目标尺寸（任意尺寸复用同一张图）。"""
+        raw_dir = self._ensure_raw_pack()
+        if raw_dir is None:
+            return None
+
+        for name in emoji_asset_names(emoji_text):
+            path = raw_dir / f"{name}.png"
+            if not path.is_file():
+                continue
+            try:
+                with Image.open(path) as raw:
+                    img = raw.convert("RGBA").resize((size, size), Image.LANCZOS)
+            except Exception as e:
+                logger.warning(f"[Emoji] 资产包文件损坏，已移除: {path.name} - {e}")
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+                continue
+
+            codepoints = '_'.join(f'{ord(c):04X}' for c in emoji_text)
+            self._remember_cache(f"{emoji_text}_{size}", img)
+            try:
+                img.save(self._cache_dir / f"{codepoints}_{size}.png", "PNG")
+            except Exception:
+                pass
+            logger.debug(f"[Emoji] 资产包命中: {path.name} -> {size}px")
+            return img.copy()
+
+        return None
+
     def render_emoji(self, emoji_text: str, size: int,
                      fallback_font: Optional[ImageFont.FreeTypeFont] = None) -> Optional[Image.Image]:
         """获取 emoji 图片，支持 CDN、本地字体、占位图多级兜底"""
@@ -178,6 +310,11 @@ class EmojiHandler:
             logger.debug(f"[Emoji] 内存缓存命中: {cache_key}")
             self._cache.move_to_end(cache_key)
             return self._cache[cache_key].copy()
+
+        # 1.5 本地资产包（纯本地、离线可用，任意尺寸缩放复用）
+        raw_image = self._load_from_raw(emoji_text, size)
+        if raw_image is not None:
+            return raw_image
 
         # font 模式：完全不走网络
         if self._mode == "font":
@@ -221,6 +358,11 @@ class EmojiHandler:
                 req = Request(url, headers=headers)
                 with urlopen(req, timeout=self._timeout) as response:
                     img_data = response.read()
+                # 有的 CDN 对缺失文件返回 200 + 文本，必须校验后才能落盘
+                if not is_valid_image_bytes(img_data):
+                    last_error = ValueError(f"响应不是有效图片: {url}")
+                    logger.debug(f"[Emoji] CDN 返回非图片内容，已忽略: {url}")
+                    continue
                 img = Image.open(BytesIO(img_data)).convert("RGBA").resize((size, size), Image.LANCZOS)
 
                 # 下载成功：清掉失败标记，避免“恢复后仍然出占位图”
@@ -390,43 +532,11 @@ class EmojiHandler:
     # ------------------------------------------------------------------ #
 
     def _get_twemoji_urls(self, emoji_text: str) -> list:
-        """生成所有可能的 Twemoji URL 格式（按命中概率排序）"""
+        """生成所有可能的 Twemoji URL（格式优先，其次换源）"""
         urls = []
-
-        # 规范化：移除变体选择符；保留零宽连接符
-        no_fe0f = [c for c in emoji_text if c != '\ufe0f']
-        stripped_all = [c for c in emoji_text if c not in ('\ufe0f', '\u200d')]
-
-        formats = []
-
-        # 格式 1: canonical（移除 fe0f，保留 200d），Twemoji 最常用的命名方式
-        canonical = '-'.join(f'{ord(c):x}' for c in no_fe0f)
-        if canonical:
-            formats.append(canonical)
-
-        # 格式 2: 原始序列（带 fe0f），用于少数依赖 fe0f 的文件名
-        original = '-'.join(f'{ord(c):x}' for c in emoji_text)
-        if original and original != canonical:
-            formats.append(original)
-
-        # 格式 3: 完全清理（移除 fe0f 与 200d），用于罕见 fallback
-        stripped = '-'.join(f'{ord(c):x}' for c in stripped_all)
-        if stripped and stripped != canonical:
-            formats.append(stripped)
-
-        # 格式 4/5: 单字符及其 fe0f 变体（仅适用于简单 emoji）
-        if len(stripped_all) == 1:
-            base = f'{ord(stripped_all[0]):x}'
-            if base not in formats:
-                formats.append(base)
-            fe0f_variant = f'{base}-fe0f'
-            if fe0f_variant not in formats:
-                formats.append(fe0f_variant)
-
-        for cp in formats:
+        for name in emoji_asset_names(emoji_text):
             for base in self.CDN_BASES:
-                urls.append(f"{base}/{cp}.png")
-
+                urls.append(f"{base}/{name}.png")
         return urls
 
     def _remember_cache(self, key: str, image: Image.Image):

@@ -3,6 +3,7 @@
 import tempfile
 import unicodedata
 from collections import OrderedDict
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -256,6 +257,42 @@ class TextRenderer:
         is_mono = (max(widths) - min(widths)) <= 1.0
         self._mono_grid_cache[key] = is_mono
         return is_mono
+
+    def _split_oversized_inline_code(self, segments: List[TextSegment],
+                                     effective_width: int, font_size: int) -> List[TextSegment]:
+        """把比整行还宽的行内代码切成多段（按等宽列对齐），避免整段被丢弃。
+
+        行内代码是原子布局单元，放不下时不会拆行；但若它本身比一整行还宽，
+        原子分支无法放置，旧实现会直接跳过后面的绘制，导致内容凭空消失
+        （例如超长命令/路径）。这里按每行可容纳的列数切块，切片仍保留 code 属性。
+        """
+        limit = max(1, int(effective_width) - 2)
+        cell = max(1, self._code_cell(font_size))
+        max_cells = max(1, limit // cell)
+
+        result: List[TextSegment] = []
+        for seg in segments:
+            if seg.code_block or not seg.code:
+                result.append(seg)
+                continue
+            if sum(_char_cells(ch) for ch in seg.text) * cell <= limit:
+                result.append(seg)
+                continue
+
+            chunk: List[str] = []
+            cells = 0
+            for ch in seg.text:
+                width = _char_cells(ch)
+                if chunk and cells + width > max_cells:
+                    result.append(replace(seg, text="".join(chunk)))
+                    chunk = []
+                    cells = 0
+                chunk.append(ch)
+                cells += width
+            if chunk:
+                result.append(replace(seg, text="".join(chunk)))
+
+        return result
 
     def _draw_mono_run(self, draw: ImageDraw.ImageDraw, segments: List[TextSegment],
                        x: int, baseline: int, size: int,
@@ -663,6 +700,10 @@ class TextRenderer:
                 min_content_width=max(20, emoji_size),
             )
             effective_width = line_layout["effective_width"]
+
+            # 行内代码整段放不下时，layout 分支会整段跳过（内容丢失），
+            # 因此先按列宽切成多段，让每段都能独立参与原子换行。
+            segments = self._split_oversized_inline_code(segments, effective_width, real_font_size)
 
             for seg in segments:
                 if getattr(seg, "is_newline", False):

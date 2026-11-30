@@ -110,7 +110,7 @@
   "emoji_cache_dir": {
     "type": "string",
     "description": "Emoji 磁盘缓存目录（相对或绝对路径）",
-    "hint": "留空则使用插件根目录下的 .emoji-cache 目录。缓存可跨会话复用，减少网络请求。",
+    "hint": "留空则使用插件根目录下的 .emoji-cache 目录。缓存可跨会话复用，减少网络请求；内置的 ziti/twemoji-72x72.zip 会在首次渲染时解压到其中的 raw/ 子目录（72×72 原图，任意尺寸缩放复用）。",
     "default": ""
   },
   "emoji_timeout": {
@@ -128,7 +128,7 @@
   "emoji_mode": {
     "type": "string",
     "description": "Emoji 加载模式",
-    "hint": "cdn=仅使用 Twemoji CDN（失败后只能用正文字体绘制，可能显示方框）；auto=优先 CDN，失败时回退本地彩色 emoji 字体（推荐）；font=完全禁用网络，仅使用本地彩色 emoji 字体。",
+    "hint": "三种模式都会先用本地资产包（ziti/twemoji-72x72.zip 解压出的 72×72 原图，离线可用）。cdn=不再用本地彩色字体/占位块兜底（失败只能靠正文字体，可能显示方框）；auto=再回退本地彩色 emoji 字体（推荐）；font=完全不走网络，仅用资产包+本地彩色字体。",
     "default": "auto",
     "options": ["cdn", "auto", "font"]
   },

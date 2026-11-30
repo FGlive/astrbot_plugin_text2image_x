@@ -220,3 +220,5 @@ CLAUDE.md
 
 # Build artifacts
 *.zip
+# 例外：随插件分发的 emoji 离线资产包
+!ziti/twemoji-72x72.zip
